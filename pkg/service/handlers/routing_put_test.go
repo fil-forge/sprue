@@ -64,12 +64,13 @@ func invokeRoutingPut(
 	policy ucan.Issuer,
 	uploadService ucan.Issuer,
 	candidates routingcmds.CandidateSet,
+	level *uint64,
 ) (execution.Request, *execution.ExecResponse) {
 	t.Helper()
 	inv, err := routingcmds.Put.Invoke(
 		policy,
 		policy.DID(),
-		&routingcmds.PutArguments{Candidates: candidates},
+		&routingcmds.PutArguments{Candidates: candidates, Level: level},
 		invocation.WithAudience(uploadService.DID()),
 	)
 	require.NoError(t, err)
@@ -90,7 +91,7 @@ func TestRoutingPutHandler(t *testing.T) {
 		nodeA, nodeB := registerNode(t, deps), registerNode(t, deps)
 		policy := testutil.RandomIssuer(t)
 
-		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(nodeA, nodeB))
+		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(nodeA, nodeB), nil)
 		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
 
 		_, err := routingcmds.Put.Unpack(res.Receipt())
@@ -107,9 +108,9 @@ func TestRoutingPutHandler(t *testing.T) {
 		nodeA, nodeB := registerNode(t, deps), registerNode(t, deps)
 		policy := testutil.RandomIssuer(t)
 
-		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(nodeA))
+		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(nodeA), nil)
 		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
-		req, res = invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(nodeB))
+		req, res = invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(nodeB), nil)
 		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
 
 		rec, err := deps.policyStore.GetPolicy(ctx, policy.DID())
@@ -117,12 +118,60 @@ func TestRoutingPutHandler(t *testing.T) {
 		require.Equal(t, []did.DID{nodeB}, rec.Candidates)
 	})
 
+	t.Run("stores failure domain paths and the level", func(t *testing.T) {
+		deps := newRoutingTestDeps(t)
+		handler := handlers.NewRoutingPutHandler(deps.router, logger)
+		nodeA, nodeB := registerNode(t, deps), registerNode(t, deps)
+		policy := testutil.RandomIssuer(t)
+		level := uint64(2)
+		set := routingcmds.CandidateSet{Entries: map[did.DID]routingcmds.Candidate{
+			nodeA: {Path: []string{"us-east", "site-1", "enc-1", "disk-1"}},
+			nodeB: {Path: []string{"us-east", "site-1", "enc-2", "disk-1"}},
+		}}
+
+		req, res := invokeRoutingPut(t, ctx, policy, uploadService, set, &level)
+		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
+		_, err := routingcmds.Put.Unpack(res.Receipt())
+		require.NoError(t, err)
+
+		rec, err := deps.policyStore.GetPolicy(ctx, policy.DID())
+		require.NoError(t, err)
+		require.Equal(t, map[did.DID][]string{
+			nodeA: {"us-east", "site-1", "enc-1", "disk-1"},
+			nodeB: {"us-east", "site-1", "enc-2", "disk-1"},
+		}, rec.Paths)
+		require.Equal(t, &level, rec.Level)
+	})
+
+	t.Run("rejects a path that does not reach the level", func(t *testing.T) {
+		deps := newRoutingTestDeps(t)
+		handler := handlers.NewRoutingPutHandler(deps.router, logger)
+		nodeA, nodeB := registerNode(t, deps), registerNode(t, deps)
+		policy := testutil.RandomIssuer(t)
+		level := uint64(2)
+		set := routingcmds.CandidateSet{Entries: map[did.DID]routingcmds.Candidate{
+			nodeA: {Path: []string{"us-east", "site-1", "enc-1"}},
+			nodeB: {},
+		}}
+
+		req, res := invokeRoutingPut(t, ctx, policy, uploadService, set, &level)
+		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
+
+		_, err := routingcmds.Put.Unpack(res.Receipt())
+		var errModel datamodel.ErrorModel
+		require.ErrorAs(t, err, &errModel)
+		require.Equal(t, routingcmds.InvalidPathErrorName, errModel.Name())
+
+		_, err = deps.policyStore.GetPolicy(ctx, policy.DID())
+		require.Error(t, err)
+	})
+
 	t.Run("rejects an empty candidate set", func(t *testing.T) {
 		deps := newRoutingTestDeps(t)
 		handler := handlers.NewRoutingPutHandler(deps.router, logger)
 		policy := testutil.RandomIssuer(t)
 
-		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet())
+		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(), nil)
 		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
 
 		_, err := routingcmds.Put.Unpack(res.Receipt())
@@ -137,7 +186,7 @@ func TestRoutingPutHandler(t *testing.T) {
 		registered := registerNode(t, deps)
 		policy := testutil.RandomIssuer(t)
 
-		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(registered, testutil.RandomDID(t)))
+		req, res := invokeRoutingPut(t, ctx, policy, uploadService, candidateSet(registered, testutil.RandomDID(t)), nil)
 		require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
 
 		_, err := routingcmds.Put.Unpack(res.Receipt())

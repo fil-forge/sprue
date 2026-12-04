@@ -24,6 +24,7 @@ import (
 const (
 	CandidateUnavailableErrorName = "CandidateUnavailable"
 	InvalidCandidatesErrorName    = routingcmds.InvalidCandidatesErrorName
+	InvalidPathErrorName          = routingcmds.InvalidPathErrorName
 )
 
 // ErrCandidateUnavailable is returned when there are no candidates willing to
@@ -41,6 +42,24 @@ type SelectOption func(*selectCfg)
 func WithExclusions(providers ...did.DID) SelectOption {
 	return func(cfg *selectCfg) {
 		cfg.exclusions = append(cfg.exclusions, providers...)
+	}
+}
+
+type putCfg struct {
+	paths map[did.DID][]string
+	level *uint64
+}
+
+type PutOption func(*putCfg)
+
+// WithFailureDomains gives a routing policy the failure domain path of each
+// candidate that has one (region, site, enclosure, disk), and the index into
+// the paths that stripes are spread across, nil for a policy that stores no
+// stripes.
+func WithFailureDomains(paths map[did.DID][]string, level *uint64) PutOption {
+	return func(cfg *putCfg) {
+		cfg.paths = paths
+		cfg.level = level
 	}
 }
 
@@ -72,9 +91,32 @@ func NewService(storageProviderStore storageprovider.Store, policyStore routingp
 // provider. Violations are returned as a named error with
 // [InvalidCandidatesErrorName]. Cause is the CID of the task for the invocation
 // making the change.
-func (s *Service) PutPolicy(ctx context.Context, policy did.DID, candidates []did.DID, cause cid.Cid) error {
+//
+// With [WithFailureDomains] the policy also stores each candidate's failure
+// domain path and the level stripes are spread across. When a level is set,
+// every candidate needs a path with an entry at that index; otherwise the
+// error is named [InvalidPathErrorName], as it is for a path with an empty
+// entry. Without the option the policy has no
+// paths and no level.
+func (s *Service) PutPolicy(ctx context.Context, policy did.DID, candidates []did.DID, cause cid.Cid, options ...PutOption) error {
+	cfg := putCfg{}
+	for _, o := range options {
+		o(&cfg)
+	}
 	if len(candidates) == 0 {
 		return errors.New(InvalidCandidatesErrorName, "routing policy requires at least one candidate")
+	}
+	for c, path := range cfg.paths {
+		if slices.Contains(path, "") {
+			return errors.New(InvalidPathErrorName, fmt.Sprintf("candidate %s has a path with an empty entry", c))
+		}
+	}
+	if cfg.level != nil {
+		for _, c := range candidates {
+			if path := cfg.paths[c]; uint64(len(path)) <= *cfg.level {
+				return errors.New(InvalidPathErrorName, fmt.Sprintf("candidate %s has a path of %d entries, which does not reach level %d", c, len(path), *cfg.level))
+			}
+		}
 	}
 	for _, c := range candidates {
 		_, err := s.storageProviderStore.Get(ctx, c)
@@ -85,7 +127,7 @@ func (s *Service) PutPolicy(ctx context.Context, policy did.DID, candidates []di
 			return fmt.Errorf("getting storage provider %s: %w", c, err)
 		}
 	}
-	if err := s.policyStore.SetCandidates(ctx, policy, candidates, cause); err != nil {
+	if err := s.policyStore.SetCandidates(ctx, policy, candidates, cause, routingpolicy.WithFailureDomains(cfg.paths, cfg.level)); err != nil {
 		return fmt.Errorf("storing routing policy: %w", err)
 	}
 	return nil

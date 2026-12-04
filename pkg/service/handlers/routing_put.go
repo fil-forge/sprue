@@ -26,15 +26,21 @@ func NewRoutingPutHandler(router *routing.Service, logger *zap.Logger) server.Ro
 			log.Debug("putting routing policy")
 
 			candidates := make([]did.DID, 0, len(args.Candidates.Entries))
-			for c := range args.Candidates.Entries {
+			paths := make(map[did.DID][]string, len(args.Candidates.Entries))
+			for c, props := range args.Candidates.Entries {
 				candidates = append(candidates, c)
+				if len(props.Path) > 0 {
+					paths[c] = props.Path
+				}
 			}
 
-			err := router.PutPolicy(req.Context(), policy, candidates, req.Invocation().Task().Link())
+			err := router.PutPolicy(req.Context(), policy, candidates, req.Invocation().Task().Link(),
+				routing.WithFailureDomains(paths, args.Level))
 			if err != nil {
 				var named errors.Named
-				if stderrors.As(err, &named) && named.Name() == routing.InvalidCandidatesErrorName {
-					log.Warn("invalid routing policy candidates", zap.Error(err))
+				if stderrors.As(err, &named) &&
+					(named.Name() == routing.InvalidCandidatesErrorName || named.Name() == routing.InvalidPathErrorName) {
+					log.Warn("invalid routing policy", zap.Error(err))
 					return res.SetFailure(err)
 				}
 				log.Error("failed to put routing policy", zap.Error(err))

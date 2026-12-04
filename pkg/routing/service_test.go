@@ -328,6 +328,79 @@ func TestPutPolicy(t *testing.T) {
 		require.Equal(t, routing.InvalidCandidatesErrorName, named.Name())
 	})
 
+	t.Run("stores failure domain paths and the level", func(t *testing.T) {
+		store, policies := spmemory.New(), rpmemory.New()
+		svc := routing.NewService(store, policies, logger)
+		a, b := addProvider(t, store, 100, nil), addProvider(t, store, 100, nil)
+		policy := testutil.RandomDID(t)
+		paths := map[did.DID][]string{
+			a.Provider: {"us-east", "site-1", "enc-1", "disk-1"},
+			b.Provider: {"us-east", "site-1", "enc-2", "disk-1"},
+		}
+		level := uint64(2)
+
+		require.NoError(t, svc.PutPolicy(ctx, policy, []did.DID{a.Provider, b.Provider}, testutil.RandomCID(t),
+			routing.WithFailureDomains(paths, &level)))
+		rec, err := policies.GetPolicy(ctx, policy)
+		require.NoError(t, err)
+		require.Equal(t, paths, rec.Paths)
+		require.Equal(t, &level, rec.Level)
+
+		// A put without them clears both.
+		require.NoError(t, svc.PutPolicy(ctx, policy, []did.DID{a.Provider}, testutil.RandomCID(t)))
+		rec, err = policies.GetPolicy(ctx, policy)
+		require.NoError(t, err)
+		require.Empty(t, rec.Paths)
+		require.Nil(t, rec.Level)
+	})
+
+	t.Run("paths without a level are stored", func(t *testing.T) {
+		store, policies := spmemory.New(), rpmemory.New()
+		svc := routing.NewService(store, policies, logger)
+		a, b := addProvider(t, store, 100, nil), addProvider(t, store, 100, nil)
+		policy := testutil.RandomDID(t)
+		paths := map[did.DID][]string{a.Provider: {"us-east"}}
+
+		require.NoError(t, svc.PutPolicy(ctx, policy, []did.DID{a.Provider, b.Provider}, testutil.RandomCID(t),
+			routing.WithFailureDomains(paths, nil)))
+		rec, err := policies.GetPolicy(ctx, policy)
+		require.NoError(t, err)
+		require.Equal(t, paths, rec.Paths)
+		require.Nil(t, rec.Level)
+	})
+
+	t.Run("rejects a path that does not reach the level", func(t *testing.T) {
+		store, policies := spmemory.New(), rpmemory.New()
+		svc := routing.NewService(store, policies, logger)
+		a, b := addProvider(t, store, 100, nil), addProvider(t, store, 100, nil)
+		level := uint64(2)
+
+		for name, paths := range map[string]map[did.DID][]string{
+			"no paths":       nil,
+			"one missing":    {a.Provider: {"us-east", "site-1", "enc-1"}},
+			"one too short":  {a.Provider: {"us-east", "site-1", "enc-1"}, b.Provider: {"us-east", "site-1"}},
+			"an empty entry": {a.Provider: {"us-east", "site-1", "enc-1"}, b.Provider: {"us-east", "", "enc-2"}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				policy := testutil.RandomDID(t)
+				err := svc.PutPolicy(ctx, policy, []did.DID{a.Provider, b.Provider}, testutil.RandomCID(t),
+					routing.WithFailureDomains(paths, &level))
+				var named errors.Named
+				require.ErrorAs(t, err, &named)
+				require.Equal(t, routing.InvalidPathErrorName, named.Name())
+				_, err = policies.GetPolicy(ctx, policy)
+				require.ErrorIs(t, err, routingpolicy.ErrPolicyNotFound)
+			})
+		}
+
+		// A path that just reaches the level is enough.
+		require.NoError(t, svc.PutPolicy(ctx, testutil.RandomDID(t), []did.DID{a.Provider, b.Provider}, testutil.RandomCID(t),
+			routing.WithFailureDomains(map[did.DID][]string{
+				a.Provider: {"us-east", "site-1", "enc-1"},
+				b.Provider: {"us-east", "site-1", "enc-2"},
+			}, &level)))
+	})
+
 	t.Run("use requires a known policy", func(t *testing.T) {
 		svc := routing.NewService(spmemory.New(), rpmemory.New(), logger)
 		err := svc.UseSpacePolicy(ctx, testutil.RandomDID(t), testutil.RandomDID(t), testutil.RandomCID(t))
