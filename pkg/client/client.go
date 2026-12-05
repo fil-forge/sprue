@@ -216,15 +216,13 @@ func (c *Client) AdminProviderWeightSet(ctx context.Context, providerID did.DID,
 	return rcpt, nil
 }
 
-// RoutingPut replaces the candidate set of the routing policy. The issuer must
-// hold a proof chain from proofs rooted at the policy; proofs may be nil when
-// the issuer is the policy itself.
-func (c *Client) RoutingPut(ctx context.Context, policy did.DID, candidates []did.DID, proofs ucanlib.ProofStore, options ...invocation.Option) (ucan.Receipt, error) {
-	entries := make(map[did.DID]routingcmds.Candidate, len(candidates))
-	for _, cand := range candidates {
-		entries[cand] = routingcmds.Candidate{}
-	}
-	args := &routingcmds.PutArguments{Candidates: routingcmds.CandidateSet{Entries: entries}}
+// RoutingPut replaces the candidate set of the routing policy. Each candidate
+// may carry its failure domain path, and level, when not nil, is the index
+// into the paths that stripes are spread across. The issuer must hold a proof
+// chain from proofs rooted at the policy; proofs may be nil when the issuer is
+// the policy itself.
+func (c *Client) RoutingPut(ctx context.Context, policy did.DID, candidates map[did.DID]routingcmds.Candidate, level *uint64, proofs ucanlib.ProofStore, options ...invocation.Option) (ucan.Receipt, error) {
+	args := &routingcmds.PutArguments{Candidates: routingcmds.CandidateSet{Entries: candidates}, Level: level}
 	rcpt, err := invokeRouting(c, ctx, routingcmds.Put, policy, args, proofs, options...)
 	if err != nil {
 		return nil, fmt.Errorf("routing put: %w", err)

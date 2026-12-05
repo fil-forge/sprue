@@ -31,6 +31,12 @@ type PolicyRecord struct {
 	Policy did.DID
 	// Candidates are the storage nodes writes may be routed to.
 	Candidates []did.DID
+	// Paths holds the failure domain path of each candidate that has one,
+	// widest first: region, site, enclosure, disk.
+	Paths map[did.DID][]string
+	// Level is the index into each path of the failure domain that stripes
+	// are spread across. Nil for a policy that stores no stripes.
+	Level *uint64
 	// Cause is the CID of the task for the invocation that last set the
 	// candidates.
 	Cause cid.Cid
@@ -55,11 +61,40 @@ type SpaceRecord struct {
 	UpdatedAt time.Time
 }
 
+// SetConfig holds the optional parts of a policy that [Store.SetCandidates]
+// stores with its candidates.
+type SetConfig struct {
+	Paths map[did.DID][]string
+	Level *uint64
+}
+
+// SetOption sets an optional part of a policy.
+type SetOption func(*SetConfig)
+
+// WithFailureDomains stores the failure domain path of each candidate that
+// has one, and the level stripes are spread across, nil for none.
+func WithFailureDomains(paths map[did.DID][]string, level *uint64) SetOption {
+	return func(cfg *SetConfig) {
+		cfg.Paths = paths
+		cfg.Level = level
+	}
+}
+
+// NewSetConfig applies options to an empty config.
+func NewSetConfig(options ...SetOption) SetConfig {
+	cfg := SetConfig{}
+	for _, o := range options {
+		o(&cfg)
+	}
+	return cfg
+}
+
 type Store interface {
 	// SetCandidates replaces the candidate set of a policy, creating the policy
 	// if it does not exist. The candidate set must not be empty. Cause is the
-	// CID of the task for the invocation making the change.
-	SetCandidates(ctx context.Context, policy did.DID, candidates []did.DID, cause cid.Cid) error
+	// CID of the task for the invocation making the change. The policy's paths
+	// and level are replaced too: without [WithFailureDomains] it has neither.
+	SetCandidates(ctx context.Context, policy did.DID, candidates []did.DID, cause cid.Cid, options ...SetOption) error
 	// GetPolicy returns a policy record. May return [ErrPolicyNotFound].
 	GetPolicy(ctx context.Context, policy did.DID) (PolicyRecord, error)
 	// SetSpacePolicy sets the policy a space references, replacing any existing
