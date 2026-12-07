@@ -1,0 +1,55 @@
+-- +goose Up
+-- +goose StatementBegin
+-- A stripe being added: one row from the /stripe/add that allocates its
+-- pieces until every piece is accepted or the deadline passes. task is the
+-- /stripe/add task link, and scheme is the DAG-CBOR scheme from its
+-- arguments.
+CREATE TABLE stripe_pending (
+    task        TEXT        PRIMARY KEY,
+    space       TEXT        NOT NULL,
+    scheme      BYTEA       NOT NULL,
+    size        BIGINT      NOT NULL,
+    deadline    TIMESTAMPTZ NOT NULL,
+    inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- The storage node allocated for each slot of a pending stripe. digest is
+-- NULL until the node accepts the slot's piece.
+CREATE TABLE stripe_pending_piece (
+    task     TEXT    NOT NULL REFERENCES stripe_pending (task) ON DELETE CASCADE,
+    slot     INTEGER NOT NULL,
+    provider TEXT    NOT NULL,
+    digest   TEXT,
+    PRIMARY KEY (task, slot)
+);
+
+-- A complete stripe a space holds. stripe is S, the link of record, which is
+-- the DAG-CBOR stripe record. cause is the /stripe/add task link.
+CREATE TABLE stripe (
+    space       TEXT        NOT NULL,
+    stripe      TEXT        NOT NULL,
+    record      BYTEA       NOT NULL,
+    cause       TEXT        NOT NULL,
+    inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (space, stripe)
+);
+
+-- Placement: the storage node that holds each slot's piece of a stripe.
+CREATE TABLE stripe_piece (
+    space    TEXT    NOT NULL,
+    stripe   TEXT    NOT NULL,
+    slot     INTEGER NOT NULL,
+    provider TEXT    NOT NULL,
+    digest   TEXT    NOT NULL,
+    PRIMARY KEY (space, stripe, slot),
+    FOREIGN KEY (space, stripe) REFERENCES stripe (space, stripe) ON DELETE CASCADE
+);
+-- +goose StatementEnd
+
+-- +goose Down
+-- +goose StatementBegin
+DROP TABLE IF EXISTS stripe_piece;
+DROP TABLE IF EXISTS stripe;
+DROP TABLE IF EXISTS stripe_pending_piece;
+DROP TABLE IF EXISTS stripe_pending;
+-- +goose StatementEnd

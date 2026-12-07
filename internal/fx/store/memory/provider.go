@@ -23,6 +23,8 @@ import (
 	memspacediff "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storageprovider "github.com/fil-forge/sprue/pkg/store/storage_provider"
 	memstorageprovider "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
+	memstripe "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	"github.com/fil-forge/sprue/pkg/store/subscription"
 	memsubscription "github.com/fil-forge/sprue/pkg/store/subscription/memory"
 	"github.com/fil-forge/sprue/pkg/store/upload"
@@ -47,6 +49,7 @@ var Module = fx.Module("memory-store",
 		NewSpaceDiffStore,
 		NewUploadDiffStore,
 		NewStorageProviderStore,
+		NewStripeStore,
 		NewSubscriptionStore,
 		NewUploadStore,
 	),
@@ -78,6 +81,10 @@ func NewSpaceMetricsStore() metrics.SpaceStore {
 
 func NewAdminMetricsStore() metrics.Store {
 	return memmetrics.New()
+}
+
+func NewStripeStore() stripe.Store {
+	return memstripe.New()
 }
 
 func NewReplicaStore() replica.Store {

@@ -38,6 +38,8 @@ import (
 	pgspacediff "github.com/fil-forge/sprue/pkg/store/space_diff/postgres"
 	storageprovider "github.com/fil-forge/sprue/pkg/store/storage_provider"
 	pgstorageprovider "github.com/fil-forge/sprue/pkg/store/storage_provider/postgres"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
+	pgstripe "github.com/fil-forge/sprue/pkg/store/stripe/postgres"
 	"github.com/fil-forge/sprue/pkg/store/subscription"
 	pgsubscription "github.com/fil-forge/sprue/pkg/store/subscription/postgres"
 	"github.com/fil-forge/sprue/pkg/store/upload"
@@ -71,6 +73,7 @@ var Module = fx.Module("postgres-store",
 		fx.Annotate(NewSpaceDiffStore, fx.As(fx.Self()), fx.As(new(spacediff.Store))),
 		fx.Annotate(NewUploadDiffStore, fx.As(fx.Self()), fx.As(new(uploaddiff.Store))),
 		fx.Annotate(NewStorageProviderStore, fx.As(new(storageprovider.Store))),
+		fx.Annotate(NewStripeStore, fx.As(new(stripe.Store))),
 		fx.Annotate(NewSubscriptionStore, fx.As(new(subscription.Store))),
 		fx.Annotate(NewUploadStore, fx.As(new(upload.Store))),
 	),
@@ -227,6 +230,10 @@ func NewSpaceMetricsStore(mdb *MigratedPool) *pgmetrics.SpaceStore {
 
 func NewAdminMetricsStore(mdb *MigratedPool) *pgmetrics.Store {
 	return pgmetrics.New(mdb.Pool)
+}
+
+func NewStripeStore(mdb *MigratedPool) stripe.Store {
+	return pgstripe.New(mdb.Pool)
 }
 
 func NewReplicaStore(mdb *MigratedPool) replica.Store {
