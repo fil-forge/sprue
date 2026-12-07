@@ -78,6 +78,44 @@ func TestRoutingPolicyStore(t *testing.T) {
 				require.Equal(t, []did.DID{nodeB}, rec.Candidates)
 			})
 
+			t.Run("sets, gets and clears failure domains", func(t *testing.T) {
+				policy := testutil.RandomDID(t)
+				nodeA, nodeB, nodeC := testutil.RandomDID(t), testutil.RandomDID(t), testutil.RandomDID(t)
+				level := uint64(2)
+				paths := map[did.DID][]string{
+					nodeA: {"us-east", "site-1", "enc-1", "disk-1"},
+					nodeB: {"us-east", "site-1", "enc-2", "disk-7"},
+					nodeC: nil,
+				}
+
+				require.NoError(t, s.SetCandidates(ctx, policy, []did.DID{nodeA, nodeB, nodeC}, testutil.RandomCID(t),
+					routingpolicy.WithFailureDomains(paths, &level)))
+
+				rec, err := s.GetPolicy(ctx, policy)
+				require.NoError(t, err)
+				// A candidate without a path has no entry.
+				require.Equal(t, map[did.DID][]string{
+					nodeA: {"us-east", "site-1", "enc-1", "disk-1"},
+					nodeB: {"us-east", "site-1", "enc-2", "disk-7"},
+				}, rec.Paths)
+				require.Equal(t, &level, rec.Level)
+
+				// Level 0 is a level, and is kept apart from no level.
+				zero := uint64(0)
+				require.NoError(t, s.SetCandidates(ctx, policy, []did.DID{nodeA}, testutil.RandomCID(t),
+					routingpolicy.WithFailureDomains(map[did.DID][]string{nodeA: {"us-east"}}, &zero)))
+				rec, err = s.GetPolicy(ctx, policy)
+				require.NoError(t, err)
+				require.Equal(t, &zero, rec.Level)
+
+				// Setting the candidates alone clears the paths and the level.
+				require.NoError(t, s.SetCandidates(ctx, policy, []did.DID{nodeA}, testutil.RandomCID(t)))
+				rec, err = s.GetPolicy(ctx, policy)
+				require.NoError(t, err)
+				require.Empty(t, rec.Paths)
+				require.Nil(t, rec.Level)
+			})
+
 			t.Run("rejects empty candidates", func(t *testing.T) {
 				require.Error(t, s.SetCandidates(ctx, testutil.RandomDID(t), nil, testutil.RandomCID(t)))
 			})

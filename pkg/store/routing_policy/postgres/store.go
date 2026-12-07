@@ -3,8 +3,10 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	routingpolicy "github.com/fil-forge/sprue/pkg/store/routing_policy"
@@ -29,22 +31,43 @@ func New(pool *pgxpool.Pool) *Store {
 
 func (s *Store) Initialize(ctx context.Context) error { return nil }
 
-func (s *Store) SetCandidates(ctx context.Context, policy did.DID, candidates []did.DID, cause cid.Cid) error {
+func (s *Store) SetCandidates(ctx context.Context, policy did.DID, candidates []did.DID, cause cid.Cid, options ...routingpolicy.SetOption) error {
 	if len(candidates) == 0 {
 		return fmt.Errorf("missing candidates")
+	}
+	cfg := routingpolicy.NewSetConfig(options...)
+	paths := make(map[string][]string, len(cfg.Paths))
+	for node, path := range cfg.Paths {
+		if len(path) > 0 {
+			paths[node.String()] = path
+		}
+	}
+	pathsJSON, err := json.Marshal(paths)
+	if err != nil {
+		return fmt.Errorf("encoding candidate paths: %w", err)
+	}
+	var level *int64
+	if cfg.Level != nil {
+		if *cfg.Level > math.MaxInt32 {
+			return fmt.Errorf("level %d is too large", *cfg.Level)
+		}
+		l := int64(*cfg.Level)
+		level = &l
 	}
 	strs := make([]string, 0, len(candidates))
 	for _, c := range candidates {
 		strs = append(strs, c.String())
 	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO routing_policy (policy, candidates, cause)
-		VALUES ($1, $2, $3)
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO routing_policy (policy, candidates, cause, paths, level)
+		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (policy) DO UPDATE
 		SET candidates = EXCLUDED.candidates,
 		    cause = EXCLUDED.cause,
+		    paths = EXCLUDED.paths,
+		    level = EXCLUDED.level,
 		    updated_at = NOW()
-	`, policy.String(), strs, cause.String())
+	`, policy.String(), strs, cause.String(), pathsJSON, level)
 	if err != nil {
 		return fmt.Errorf("storing routing policy: %w", err)
 	}
@@ -56,14 +79,16 @@ func (s *Store) GetPolicy(ctx context.Context, policy did.DID) (routingpolicy.Po
 		policyStr  string
 		candidates []string
 		causeStr   string
+		pathsJSON  []byte
+		level      *int64
 		insertedAt time.Time
 		updatedAt  time.Time
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT policy, candidates, cause, inserted_at, updated_at
+		SELECT policy, candidates, cause, paths, level, inserted_at, updated_at
 		FROM routing_policy
 		WHERE policy = $1
-	`, policy.String()).Scan(&policyStr, &candidates, &causeStr, &insertedAt, &updatedAt)
+	`, policy.String()).Scan(&policyStr, &candidates, &causeStr, &pathsJSON, &level, &insertedAt, &updatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return routingpolicy.PolicyRecord{}, routingpolicy.ErrPolicyNotFound
 	}
@@ -86,9 +111,28 @@ func (s *Store) GetPolicy(ctx context.Context, policy did.DID) (routingpolicy.Po
 	if err != nil {
 		return routingpolicy.PolicyRecord{}, fmt.Errorf("parsing cause CID: %w", err)
 	}
+	var pathStrs map[string][]string
+	if err := json.Unmarshal(pathsJSON, &pathStrs); err != nil {
+		return routingpolicy.PolicyRecord{}, fmt.Errorf("decoding candidate paths: %w", err)
+	}
+	paths := make(map[did.DID][]string, len(pathStrs))
+	for c, path := range pathStrs {
+		d, err := did.Parse(c)
+		if err != nil {
+			return routingpolicy.PolicyRecord{}, fmt.Errorf("parsing DID of candidate path: %w", err)
+		}
+		paths[d] = path
+	}
+	var recLevel *uint64
+	if level != nil {
+		l := uint64(*level)
+		recLevel = &l
+	}
 	return routingpolicy.PolicyRecord{
 		Policy:     policyDID,
 		Candidates: dids,
+		Paths:      paths,
+		Level:      recLevel,
 		Cause:      cause,
 		InsertedAt: insertedAt,
 		UpdatedAt:  updatedAt,
