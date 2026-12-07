@@ -89,6 +89,10 @@ var Module = fx.Module("service-handlers",
 			fx.ResultTags(`group:"ucan_handlers"`),
 		),
 		fx.Annotate(
+			handlers.NewStripeAddHandler,
+			fx.ResultTags(`group:"ucan_handlers"`),
+		),
+		fx.Annotate(
 			handlers.NewSpaceInfoHandler,
 			fx.ResultTags(`group:"ucan_handlers"`),
 		),
