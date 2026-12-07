@@ -516,15 +516,16 @@ func replayAdd(ctx context.Context, agentStore agent.Store, addRcpt ucan.Receipt
 		}
 		// The client reads the blob's location from what the accept receipt
 		// names, and fails the add when the reply carries the receipt alone.
-		attached, err := acceptAttachments(ctx, agentStore, rcpt)
+		site, pdp, err := acceptAttachments(ctx, agentStore, rcpt)
 		if err != nil {
 			log.Error("failed to get accept attachments", zap.Stringer("task", task), zap.Error(err))
 			return fmt.Errorf("getting accept attachments for %s: %w", task, err)
 		}
-		if len(attached) == 0 && rcpt.Out().IsOK() {
-			log.Warn("replaying blob add without the location commitment its accept receipt names", zap.Stringer("accept", task))
+		for _, inv := range []ucan.Invocation{site, pdp} {
+			if inv != nil {
+				invs = append(invs, inv)
+			}
 		}
-		invs = append(invs, attached...)
 	}
 
 	res.SetMetadata(container.New(
@@ -534,39 +535,33 @@ func replayAdd(ctx context.Context, agentStore agent.Store, addRcpt ucan.Receipt
 	return res.SetSuccess(&addOK)
 }
 
-// acceptAttachments returns the invocations a successful accept receipt names,
-// its location commitment and its PDP promise, from the messages stored under
-// the accept task. It returns none when the commitment is not among them or
-// rcpt is any other receipt.
-func acceptAttachments(ctx context.Context, agentStore agent.Store, rcpt ucan.Receipt) ([]ucan.Invocation, error) {
-	links := attachedLinks(rcpt)
-	if len(links) == 0 {
-		return nil, nil
+// acceptAttachments returns the location commitment and the PDP invocation a
+// successful accept receipt names, from the messages stored under the accept
+// task. A failure receipt names neither. The commitment must be found; the PDP
+// invocation is nil when it is not.
+func acceptAttachments(ctx context.Context, agentStore agent.Store, rcpt ucan.Receipt) (site, pdp ucan.Invocation, err error) {
+	if rcpt.Out().IsErr() {
+		return nil, nil, nil
+	}
+	acceptOK, err := acceptResult(rcpt)
+	if err != nil {
+		return nil, nil, err
 	}
 	page, err := agentStore.List(ctx, rcpt.Ran())
 	if err != nil {
-		return nil, fmt.Errorf("listing agent messages for %s: %w", rcpt.Ran(), err)
+		return nil, nil, fmt.Errorf("listing agent messages for %s: %w", rcpt.Ran(), err)
 	}
-	return findAttachments(page.Results, links[0], links[1]), nil
-}
-
-// findAttachments picks out of msgs the location commitment with link site
-// and the invocation of task pdp, or nothing when the commitment is missing.
-func findAttachments(msgs []ucan.Container, site, pdp cid.Cid) []ucan.Invocation {
-	var invs []ucan.Invocation
-	located := false
-	for _, msg := range msgs {
+	for _, msg := range page.Results {
 		for _, inv := range msg.Invocations() {
-			if inv.Link() == site {
-				located = true
-				invs = append(invs, inv)
-			} else if inv.Task().Link() == pdp {
-				invs = append(invs, inv)
+			if inv.Link() == acceptOK.Site {
+				site = inv
+			} else if inv.Task().Link() == acceptOK.PDP.Task {
+				pdp = inv
 			}
 		}
 	}
-	if !located {
-		return nil
+	if site == nil {
+		return nil, nil, fmt.Errorf("location commitment %s not found", acceptOK.Site)
 	}
-	return invs
+	return site, pdp, nil
 }

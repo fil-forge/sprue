@@ -417,7 +417,7 @@ func TestBlobAddHandler(t *testing.T) {
 		require.NotEmpty(t, res.Metadata().Receipts())
 	})
 
-	t.Run("blob already registered in space", func(t *testing.T) {
+	replay := func(t *testing.T, commitmentStored bool) {
 		deps := newBlobAddTestDeps(t, uploadService, logger)
 
 		space := testutil.RandomIssuer(t)
@@ -508,8 +508,12 @@ func TestBlobAddHandler(t *testing.T) {
 
 		// Persist the chain in the agent store and register the blob with cause
 		// pointing at the prior /blob/add invocation's task CID.
+		stored := []ucan.Invocation{allocInv, putInv, accInv, prevAddInv, pdpInv}
+		if commitmentStored {
+			stored = append(stored, claimInv)
+		}
 		msg := container.New(
-			container.WithInvocations(allocInv, putInv, accInv, prevAddInv, claimInv, pdpInv),
+			container.WithInvocations(stored...),
 			container.WithReceipts(allocRcpt, putRcpt, accRcpt, prevAddRcpt),
 		)
 		require.NoError(t, deps.agentStore.Write(ctx, msg, agent.Index(msg)))
@@ -530,6 +534,10 @@ func TestBlobAddHandler(t *testing.T) {
 		require.NoError(t, err)
 
 		err = deps.handler.Handler([]execution.Batch{{Request: req, Response: res}})
+		if !commitmentStored {
+			require.ErrorContains(t, err, "location commitment "+claimInv.Link().String()+" not found")
+			return
+		}
 		require.NoError(t, err)
 
 		gotAddOK, err := blobcmds.Add.Unpack(res.Receipt())
@@ -551,5 +559,8 @@ func TestBlobAddHandler(t *testing.T) {
 			claimInv.Link().String(), pdpInv.Link().String(),
 		}, got)
 		require.Len(t, res.Metadata().Receipts(), 3)
-	})
+	}
+	t.Run("blob already registered in space", func(t *testing.T) { replay(t, true) })
+	// A success the client cannot use is worse than a failure it can see.
+	t.Run("blob already registered in space, location commitment lost", func(t *testing.T) { replay(t, false) })
 }
