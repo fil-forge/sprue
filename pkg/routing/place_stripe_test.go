@@ -47,8 +47,10 @@ func TestPlaceStripe(t *testing.T) {
 		nodes     []stripeNode
 		slots     int
 		perDomain int
-		// want is the number of slots in each domain, by domain; nil when the
-		// stripe cannot be placed.
+		// held is the domain of each slot that already has a node.
+		held []string
+		// want is the number of slots in each domain, by domain, held slots
+		// included; nil when the stripe cannot be placed.
 		want map[string]int
 	}{
 		{
@@ -84,6 +86,28 @@ func TestPlaceStripe(t *testing.T) {
 			nodes: nodesIn(5, 5), slots: 3, perDomain: 1,
 		},
 		{
+			name:  "a lost slot is replaced in its own enclosure",
+			nodes: nodesIn(1, 1, 1, 1), slots: 12, perDomain: 4,
+			held: []string{"d0", "d0", "d1", "d1", "d1", "d2", "d2", "d2", "d3", "d3", "d3"},
+			want: map[string]int{"d0": 3, "d1": 3, "d2": 3, "d3": 3},
+		},
+		{
+			name:  "a lost slot moves to another enclosure when its own has no node left",
+			nodes: nodesIn(0, 1, 1, 1), slots: 12, perDomain: 4,
+			held: []string{"d0", "d0", "d1", "d1", "d1", "d2", "d2", "d2", "d3", "d3", "d3"},
+			want: map[string]int{"d0": 2, "d1": 4, "d2": 3, "d3": 3},
+		},
+		{
+			name:  "a lost slot is not replaced in a full enclosure",
+			nodes: nodesIn(1, 1), slots: 12, perDomain: 4,
+			held: []string{"d0", "d0", "d0", "d0", "d1", "d1", "d1", "d1", "d2", "d2", "d2"},
+		},
+		{
+			name:  "a lost copy does not join another copy's enclosure",
+			nodes: nodesIn(3, 3), slots: 3, perDomain: 1,
+			held: []string{"d0", "d1"},
+		},
+		{
 			name:  "no nodes hold nothing",
 			slots: 1, perDomain: 1,
 		},
@@ -91,14 +115,17 @@ func TestPlaceStripe(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			for range 50 {
-				placed, ok := placeStripe(tc.nodes, tc.slots, tc.perDomain, pick)
+				placed, ok := placeStripe(tc.nodes, tc.held, tc.slots, tc.perDomain, pick)
 				if tc.want == nil {
 					require.False(t, ok)
 					return
 				}
 				require.True(t, ok)
-				require.Len(t, placed, tc.slots)
+				require.Len(t, placed, tc.slots-len(tc.held))
 				counts := perDomainCounts(t, tc.nodes, placed)
+				for _, d := range tc.held {
+					counts[d]++
+				}
 				// Which of the equal domains gets fewer is left to chance, so
 				// compare how many domains hold each count.
 				require.Equal(t, histogram(tc.want), histogram(counts))
@@ -141,7 +168,7 @@ func TestPlaceStripeFollowsWeights(t *testing.T) {
 	}
 	chosen := make([]int, len(nodes))
 	for range 2000 {
-		placed, ok := placeStripe(nodes, 2, 1, pick)
+		placed, ok := placeStripe(nodes, nil, 2, 1, pick)
 		require.True(t, ok)
 		for _, i := range placed {
 			chosen[i]++
