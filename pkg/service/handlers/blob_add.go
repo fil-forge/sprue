@@ -466,69 +466,52 @@ func replayAdd(ctx context.Context, agentStore agent.Store, addRcpt ucan.Receipt
 		return fmt.Errorf("unmarshaling add OK result: %w", err)
 	}
 
-	invs, rcpts, err := addChain(ctx, agentStore, addOK.Site.Task, log)
-	if err != nil {
-		return err
-	}
-	res.SetMetadata(container.New(
-		container.WithInvocations(invs...),
-		container.WithReceipts(rcpts...),
-	))
-	return res.SetSuccess(&addOK)
-}
-
-// addChain returns the tasks behind an add that already ran, found from the
-// accept task its receipt promises: the allocate, put and accept invocations
-// and the allocate receipt. The put and accept receipts are included when
-// they exist, the accept receipt with the invocations it names; an add whose
-// put has not been concluded has neither yet.
-func addChain(ctx context.Context, agentStore agent.Store, site cid.Cid, log *zap.Logger) ([]ucan.Invocation, []ucan.Receipt, error) {
-	accInv, err := agentStore.GetInvocation(ctx, site)
+	accInv, err := agentStore.GetInvocation(ctx, addOK.Site.Task)
 	if err != nil {
 		log.Error("failed to get invocation for blob accept", zap.Error(err))
-		return nil, nil, fmt.Errorf("getting invocation for blob accept: %w", err)
+		return fmt.Errorf("getting invocation for blob accept: %w", err)
 	}
 	var accArgs blobcmds.AcceptArguments
 	if err := accArgs.UnmarshalCBOR(bytes.NewReader(accInv.ArgumentsBytes())); err != nil {
 		log.Error("failed to rebind accept OK result", zap.Error(err))
-		return nil, nil, fmt.Errorf("rebinding accept OK result: %w", err)
+		return fmt.Errorf("rebinding accept OK result: %w", err)
 	}
 
 	putInv, err := agentStore.GetInvocation(ctx, accArgs.Put.Task)
 	if err != nil {
 		log.Error("failed to get invocation for HTTP PUT", zap.Error(err))
-		return nil, nil, fmt.Errorf("getting invocation for HTTP PUT: %w", err)
+		return fmt.Errorf("getting invocation for HTTP PUT: %w", err)
 	}
 	var putArgs httpcmds.PutArguments
 	if err := putArgs.UnmarshalCBOR(bytes.NewReader(putInv.ArgumentsBytes())); err != nil {
 		log.Error("failed to unmarshal HTTP PUT arguments", zap.Error(err))
-		return nil, nil, fmt.Errorf("unmarshaling HTTP PUT arguments: %w", err)
+		return fmt.Errorf("unmarshaling HTTP PUT arguments: %w", err)
 	}
 
 	allocRcpt, err := agentStore.GetReceipt(ctx, putArgs.Destination.Task)
 	if err != nil {
 		log.Error("failed to get receipt for allocation", zap.Error(err))
-		return nil, nil, fmt.Errorf("getting receipt for allocation: %w", err)
+		return fmt.Errorf("getting receipt for allocation: %w", err)
 	}
 	allocInv, err := agentStore.GetInvocation(ctx, putArgs.Destination.Task)
 	if err != nil {
 		log.Error("failed to get invocation for allocation", zap.Error(err))
-		return nil, nil, fmt.Errorf("getting invocation for allocation: %w", err)
+		return fmt.Errorf("getting invocation for allocation: %w", err)
 	}
 
 	invs := []ucan.Invocation{allocInv, putInv, accInv}
 	rcpts := []ucan.Receipt{allocRcpt}
-	for _, task := range []cid.Cid{accArgs.Put.Task, site} {
+	for _, task := range []cid.Cid{accArgs.Put.Task, addOK.Site.Task} {
 		rcpt, err := agentStore.GetReceipt(ctx, task)
 		if errors.Is(err, agent.ErrReceiptNotFound) {
 			continue
 		}
 		if err != nil {
 			log.Error("failed to get receipt", zap.Stringer("task", task), zap.Error(err))
-			return nil, nil, fmt.Errorf("getting receipt for %s: %w", task, err)
+			return fmt.Errorf("getting receipt for %s: %w", task, err)
 		}
 		rcpts = append(rcpts, rcpt)
-		if task != site {
+		if task != addOK.Site.Task {
 			continue
 		}
 		// The client reads the blob's location from what the accept receipt
@@ -536,7 +519,7 @@ func addChain(ctx context.Context, agentStore agent.Store, site cid.Cid, log *za
 		site, pdp, err := acceptAttachments(ctx, agentStore, rcpt)
 		if err != nil {
 			log.Error("failed to get accept attachments", zap.Stringer("task", task), zap.Error(err))
-			return nil, nil, fmt.Errorf("getting accept attachments for %s: %w", task, err)
+			return fmt.Errorf("getting accept attachments for %s: %w", task, err)
 		}
 		for _, inv := range []ucan.Invocation{site, pdp} {
 			if inv != nil {
@@ -545,7 +528,11 @@ func addChain(ctx context.Context, agentStore agent.Store, site cid.Cid, log *za
 		}
 	}
 
-	return invs, rcpts, nil
+	res.SetMetadata(container.New(
+		container.WithInvocations(invs...),
+		container.WithReceipts(rcpts...),
+	))
+	return res.SetSuccess(&addOK)
 }
 
 // acceptAttachments returns the location commitment and the PDP invocation a

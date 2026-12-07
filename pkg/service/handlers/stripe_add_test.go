@@ -115,8 +115,6 @@ type stripeSlotResult struct {
 	allocInv ucan.Invocation
 	putInv   ucan.Invocation
 	putArgs  httpcmds.PutArguments
-	accInv   ucan.Invocation
-	accArgs  blobcmds.AcceptArguments
 }
 
 // stripeAddResult is a /stripe/add's receipt and, for a success, the tasks of
@@ -124,6 +122,9 @@ type stripeSlotResult struct {
 type stripeAddResult struct {
 	inv     ucan.Invocation
 	receipt ucan.Receipt
+	// accInv is the /stripe/accept invocation the receipt promises.
+	accInv  ucan.Invocation
+	accArgs stripecmds.AcceptArguments
 	slots   []stripeSlotResult
 }
 
@@ -166,18 +167,18 @@ func (w *stripeWorld) send(t *testing.T, inv ucan.Invocation) stripeAddResult {
 		byTask[i.Task().Link()] = i
 	}
 	addOK := testutil.Must(stripecmds.Add.Unpack(res.Receipt()))(t)
-	for _, site := range addOK.Site {
-		slot := stripeSlotResult{accInv: byTask[site.Task]}
-		require.NotNil(t, slot.accInv, "the response carries each promised accept")
-		require.NoError(t, slot.accArgs.UnmarshalCBOR(bytes.NewReader(slot.accInv.ArgumentsBytes())))
-		slot.putInv = byTask[slot.accArgs.Put.Task]
+	out.accInv = byTask[addOK.Site.Task]
+	require.NotNil(t, out.accInv, "the response carries the promised stripe accept")
+	require.NoError(t, out.accArgs.UnmarshalCBOR(bytes.NewReader(out.accInv.ArgumentsBytes())))
+	for _, put := range out.accArgs.Put {
+		slot := stripeSlotResult{putInv: byTask[put.Task]}
 		require.NotNil(t, slot.putInv, "the response carries each put")
 		require.NoError(t, slot.putArgs.UnmarshalCBOR(bytes.NewReader(slot.putInv.ArgumentsBytes())))
 		slot.allocInv = byTask[slot.putArgs.Destination.Task]
 		require.NotNil(t, slot.allocInv, "the response carries each allocation")
 		_, ok := res.Metadata().Receipt(slot.allocInv.Task().Link())
 		require.True(t, ok, "the response carries each allocation receipt")
-		slot.provider = slot.accInv.Subject()
+		slot.provider = slot.allocInv.Subject()
 		out.slots = append(out.slots, slot)
 	}
 	return out
@@ -229,12 +230,13 @@ func TestStripeAdd(t *testing.T) {
 			require.Equal(t, size, slot.putArgs.Body.Size())
 			require.False(t, destinations[slot.putArgs.Destination.Task], "each put names its own allocation")
 			destinations[slot.putArgs.Destination.Task] = true
-			require.Equal(t, slot.provider, slot.allocInv.Subject(), "the put goes to the node that accepts it")
-
-			_, hasDigest = slot.accArgs.Blob.Digest()
-			require.False(t, hasDigest, "the accept names no digest")
-			require.Empty(t, w.nodes[slot.provider].Accepts(), "nothing is accepted before the put")
+			require.Empty(t, w.nodes[slot.provider].Accepts(), "nothing is accepted before the puts are concluded")
 		}
+
+		require.Equal(t, stripecmds.Accept.Command, add.accInv.Command())
+		require.Equal(t, w.uploadService.DID(), add.accInv.Issuer(), "the upload service issues the stripe accept")
+		require.Equal(t, w.uploadService.DID(), add.accInv.Subject(), "and runs it itself")
+		require.Equal(t, w.space.DID(), add.accArgs.Space)
 
 		pending, err := w.stripes.GetPending(t.Context(), cause)
 		require.NoError(t, err)
@@ -327,8 +329,8 @@ func TestStripeAdd(t *testing.T) {
 		first := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
 		again := w.send(t, first.inv)
 		require.Len(t, again.slots, 3)
+		require.Equal(t, first.accInv.Link(), again.accInv.Link())
 		for i := range first.slots {
-			require.Equal(t, first.slots[i].accInv.Link(), again.slots[i].accInv.Link())
 			require.Equal(t, first.slots[i].putInv.Link(), again.slots[i].putInv.Link())
 			require.Equal(t, first.slots[i].allocInv.Link(), again.slots[i].allocInv.Link())
 		}

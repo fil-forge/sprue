@@ -9,6 +9,7 @@ import (
 
 	accesscmds "github.com/fil-forge/libforge/commands/access"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
+	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/libforge/identity"
@@ -46,9 +47,9 @@ const (
 
 // NewStripeAddHandler stores a chunk of data in a space as a stripe: it
 // chooses a storage node for each slot by the placement rule, allocates each
-// slot's piece on its node without a digest, and answers with the put and
-// accept tasks of every slot. The stripe is pending until every piece is
-// accepted.
+// slot's piece on its node without a digest, and answers with the put task
+// of every slot and the /stripe/accept task that completes the stripe. The
+// stripe is pending until that task has run.
 func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Service, router *routing.Service, nodeProvider piriclient.Provider, agentStore agent.Store, stripeStore stripe.Store, logger *zap.Logger) server.Route {
 	log := logger.With(zap.Stringer("handler", stripecmds.Add))
 	return stripecmds.Add.Route(
@@ -125,7 +126,7 @@ func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Ser
 			var expires int64
 			var invs []ucan.Invocation
 			var rcpts []ucan.Receipt
-			site := make([]promise.AwaitOK, 0, len(slots))
+			puts := make([]promise.AwaitOK, 0, len(slots))
 			for i, slot := range slots {
 				log := log.With(zap.Int("slot", i), zap.Stringer("provider", slot.provider.ID))
 				putInv, _, err := genPut(pieces[i], cause, slot.inv, slot.ok, log)
@@ -134,18 +135,25 @@ func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Ser
 					rejectStripeSlots(ctx, nodeProvider, agentStore, slots, log)
 					return fmt.Errorf("generating put invocation: %w", err)
 				}
-				accInv, err := stripeAcceptInvocation(ctx, nodeProvider, slot.provider, space, pieces[i], putInv)
-				if err != nil {
-					log.Error("failed to create accept invocation", zap.Error(err))
-					rejectStripeSlots(ctx, nodeProvider, agentStore, slots, log)
-					return fmt.Errorf("creating accept invocation: %w", err)
-				}
-				invs = append(invs, slot.inv, putInv, accInv)
+				invs = append(invs, slot.inv, putInv)
 				rcpts = append(rcpts, slot.rcpt)
-				site = append(site, promise.AwaitOK{Task: accInv.Task().Link()})
+				puts = append(puts, promise.AwaitOK{Task: putInv.Task().Link()})
 				pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: slot.provider.ID})
 				expires = max(expires, slot.ok.Address.Expires)
 			}
+
+			// The upload service runs this task itself, once every put is
+			// concluded. The puts make it unique to this add, so it needs no
+			// nonce.
+			accInv, err := stripecmds.Accept.Invoke(id, id.DID(),
+				&stripecmds.AcceptArguments{Space: space, Put: puts},
+				invocation.WithAudience(id.DID()), invocation.WithNoNonce())
+			if err != nil {
+				log.Error("failed to create stripe accept invocation", zap.Error(err))
+				rejectStripeSlots(ctx, nodeProvider, agentStore, slots, log)
+				return fmt.Errorf("creating stripe accept invocation: %w", err)
+			}
+			invs = append(invs, accInv)
 
 			// The stripe is given up on once no allocation can still take its
 			// piece.
@@ -160,7 +168,7 @@ func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Ser
 				container.WithInvocations(invs...),
 				container.WithReceipts(rcpts...),
 			))
-			return res.SetSuccess(&stripecmds.AddOK{Site: site})
+			return res.SetSuccess(&stripecmds.AddOK{Site: promise.AwaitOK{Task: accInv.Task().Link()}})
 		},
 	)
 }
@@ -383,35 +391,10 @@ func rejectStripeSlots(ctx context.Context, nodeProvider piriclient.Provider, ag
 	wg.Wait()
 }
 
-// stripeAcceptInvocation returns the /blob/accept invocation for a slot's
-// piece, to be executed once its /http/put is concluded.
-func stripeAcceptInvocation(
-	ctx context.Context,
-	nodeProvider piriclient.Provider,
-	node routing.StorageProviderInfo,
-	space did.DID,
-	piece blobcmds.BlobSpec,
-	putInv ucan.Invocation,
-) (ucan.Invocation, error) {
-	client, err := nodeProvider.Client(node.ID, node.Endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("creating piri client: %w", err)
-	}
-	// The proof chain for `/blob/accept` comes from the proofs the node
-	// granted the upload service at registration.
-	proofStore := ucanlib.NewContainerProofStore(node.Proofs)
-	inv, _, err := client.AcceptInvocation(ctx, &piriclient.AcceptRequest{
-		Space:         space,
-		Blob:          piece,
-		Put:           putInv.Task().Link(),
-		PutInvocation: putInv,
-	}, proofStore, invocation.WithNoNonce())
-	return inv, err
-}
-
 // replayStripeAdd answers a /stripe/add with the result of an add that
-// already ran: addRcpt's result, and for a success the allocate, put and
-// accept tasks of every slot, with the receipts that exist.
+// already ran: addRcpt's result, and for a success the /stripe/accept task
+// it promises with the put and allocate tasks of every slot. The receipts of
+// the puts and of the accept are included when they exist.
 func replayStripeAdd(ctx context.Context, agentStore agent.Store, addRcpt ucan.Receipt, res *binding.Response[*stripecmds.AddOK], log *zap.Logger) error {
 	o, x := addRcpt.Out().Unpack()
 	if addRcpt.Out().IsErr() {
@@ -427,16 +410,60 @@ func replayStripeAdd(ctx context.Context, agentStore agent.Store, addRcpt ucan.R
 		return fmt.Errorf("unmarshaling add OK result: %w", err)
 	}
 
-	var invs []ucan.Invocation
-	var rcpts []ucan.Receipt
-	for slot, site := range addOK.Site {
-		slotInvs, slotRcpts, err := addChain(ctx, agentStore, site.Task, log.With(zap.Int("slot", slot)))
-		if err != nil {
-			return err
-		}
-		invs = append(invs, slotInvs...)
-		rcpts = append(rcpts, slotRcpts...)
+	accInv, err := agentStore.GetInvocation(ctx, addOK.Site.Task)
+	if err != nil {
+		log.Error("failed to get invocation for stripe accept", zap.Error(err))
+		return fmt.Errorf("getting invocation for stripe accept: %w", err)
 	}
+	var accArgs stripecmds.AcceptArguments
+	if err := accArgs.UnmarshalCBOR(bytes.NewReader(accInv.ArgumentsBytes())); err != nil {
+		log.Error("failed to unmarshal stripe accept arguments", zap.Error(err))
+		return fmt.Errorf("unmarshaling stripe accept arguments: %w", err)
+	}
+
+	invs := []ucan.Invocation{accInv}
+	var rcpts []ucan.Receipt
+	// The receipts the client may not have yet: its own puts are included so
+	// the reply is whole, and the accept's once the task has run.
+	optional := []cid.Cid{addOK.Site.Task}
+	for slot, put := range accArgs.Put {
+		log := log.With(zap.Int("slot", slot))
+		putInv, err := agentStore.GetInvocation(ctx, put.Task)
+		if err != nil {
+			log.Error("failed to get invocation for HTTP PUT", zap.Error(err))
+			return fmt.Errorf("getting invocation for HTTP PUT: %w", err)
+		}
+		var putArgs httpcmds.PutArguments
+		if err := putArgs.UnmarshalCBOR(bytes.NewReader(putInv.ArgumentsBytes())); err != nil {
+			log.Error("failed to unmarshal HTTP PUT arguments", zap.Error(err))
+			return fmt.Errorf("unmarshaling HTTP PUT arguments: %w", err)
+		}
+		allocInv, err := agentStore.GetInvocation(ctx, putArgs.Destination.Task)
+		if err != nil {
+			log.Error("failed to get invocation for allocation", zap.Error(err))
+			return fmt.Errorf("getting invocation for allocation: %w", err)
+		}
+		allocRcpt, err := agentStore.GetReceipt(ctx, putArgs.Destination.Task)
+		if err != nil {
+			log.Error("failed to get receipt for allocation", zap.Error(err))
+			return fmt.Errorf("getting receipt for allocation: %w", err)
+		}
+		invs = append(invs, allocInv, putInv)
+		rcpts = append(rcpts, allocRcpt)
+		optional = append(optional, put.Task)
+	}
+	for _, task := range optional {
+		rcpt, err := agentStore.GetReceipt(ctx, task)
+		if errors.Is(err, agent.ErrReceiptNotFound) {
+			continue
+		}
+		if err != nil {
+			log.Error("failed to get receipt", zap.Stringer("task", task), zap.Error(err))
+			return fmt.Errorf("getting receipt for %s: %w", task, err)
+		}
+		rcpts = append(rcpts, rcpt)
+	}
+
 	res.SetMetadata(container.New(
 		container.WithInvocations(invs...),
 		container.WithReceipts(rcpts...),
