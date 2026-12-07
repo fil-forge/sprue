@@ -289,7 +289,7 @@ func TestStripeAdd(t *testing.T) {
 		require.Equal(t, 24, total)
 	})
 
-	t.Run("fails when the nodes run out", func(t *testing.T) {
+	t.Run("fails when the nodes run out and rejects the allocations it made", func(t *testing.T) {
 		w := newStripeWorld(t, 3, 1)
 		for _, node := range w.nodes {
 			node.refuse = true
@@ -299,6 +299,18 @@ func TestStripeAdd(t *testing.T) {
 		require.Equal(t, routing.CandidateUnavailableErrorName, failureName(t, add.receipt))
 		_, err := w.stripes.GetPending(t.Context(), add.inv.Task().Link())
 		require.ErrorIs(t, err, stripe.ErrPendingNotFound)
+
+		rejected := 0
+		for _, node := range w.nodes {
+			if node.refuse {
+				require.Empty(t, node.Rejects(), "a node that allocated nothing has nothing to reject")
+				continue
+			}
+			require.Len(t, node.Allocates(), 1)
+			require.Len(t, node.Rejects(), 1, "the node is told to drop its allocation")
+			rejected++
+		}
+		require.Equal(t, 2, rejected)
 	})
 
 	t.Run("reports a digest code no node supports", func(t *testing.T) {
