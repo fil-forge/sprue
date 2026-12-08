@@ -32,7 +32,7 @@ type stripePutWorld struct {
 func newStripePutWorld(t *testing.T) *stripePutWorld {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
-	pool := testutil.CreatePostgres(t)
+	pool := testPostgres(t)
 	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(), Logger: logger})
 	require.NoError(t, err)
 	tasks, err := stripetask.New(runner)
