@@ -3,6 +3,7 @@ package testutil
 import (
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/minio"
+	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 func CreateS3(t *testing.T) *url.URL {
@@ -18,7 +20,15 @@ func CreateS3(t *testing.T) *url.URL {
 	// 2026-09-11 -- every tag, pinned releases included -- and archived the
 	// project, so there is no public image left to pull. fil-forge/minio builds
 	// it from source at the tag below.
-	container, err := minio.Run(t.Context(), "ghcr.io/fil-forge/minio:RELEASE.2025-10-15T17-29-55Z")
+	//
+	// The module waits for MinIO to be live, which it is before it can serve:
+	// a bucket created in that gap fails with 503. The cluster check passes
+	// once MinIO can take writes.
+	container, err := minio.Run(t.Context(), "ghcr.io/fil-forge/minio:RELEASE.2025-10-15T17-29-55Z",
+		testcontainers.WithWaitStrategy(
+			wait.ForHTTP("/minio/health/cluster").WithPort("9000/tcp").WithStartupTimeout(30*time.Second),
+		),
+	)
 	testcontainers.CleanupContainer(t, container)
 	require.NoError(t, err)
 
