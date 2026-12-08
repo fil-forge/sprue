@@ -108,9 +108,12 @@ func remove(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]b
 // another stripe with the same piece on the node, or a blob with the same
 // bytes there. Whatever removes that queues or sends a release of its own.
 //
-// The node is shown the /stripe/remove invocation as the cause, and the
-// stripe record, which shows that the stripe the invocation names has the
-// piece. A node that cannot be reached is tried again. A node that refuses
+// For a stripe that was removed, the node is shown the /stripe/remove
+// invocation as the cause, and the stripe record, which shows that the stripe
+// the invocation names has the piece. For a stripe that failed, it is shown
+// the /stripe/accept invocation and its failure receipt, and it releases the
+// claim only if one of the accepts that task names made it. A node that
+// cannot be reached is tried again. A node that refuses
 // is not: nothing a later attempt sends would differ.
 func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
 	var args ReleaseArgs
@@ -130,13 +133,18 @@ func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunne
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding the cause: %w", err))
 	}
 	var cause ucan.Invocation
+	var options []invocation.Option
 	for _, inv := range causeCt.Invocations() {
-		if inv.Command() == stripecmds.Remove.Command {
+		switch inv.Command() {
+		case stripecmds.Remove.Command:
+			cause = inv
+			options = []invocation.Option{invocation.WithMetadata(datamodel.Map{blobcmds.StripeRecordMetadataKey: args.Record})}
+		case stripecmds.Accept.Command:
 			cause = inv
 		}
 	}
 	if cause == nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("the cause holds no %s invocation", stripecmds.Remove.Command))
+		return nil, taskrunner.Permanent(fmt.Errorf("the cause holds no %s or %s invocation", stripecmds.Remove.Command, stripecmds.Accept.Command))
 	}
 	log := t.log.With(zap.Stringer("space", space), zap.Stringer("provider", provider),
 		zap.String("digest", digestutil.Format(args.Digest)))
@@ -149,6 +157,20 @@ func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunne
 	}
 	if pieces > 0 {
 		log.Debug("another stripe relies on the claim, not releasing")
+		return nil, nil
+	}
+	// A stripe whose nodes are being asked to accept may rely on the claim
+	// before it has a piece listed. Once its outcome is decided it has its
+	// pieces, or releases of its own.
+	var accepting int
+	if err := ex.DB().QueryRow(ctx, `
+		SELECT count(*) FROM stripe_pending_piece p JOIN stripe_pending s ON s.task = p.task
+		WHERE s.space = $1 AND s.accepting AND s.outcome IS NULL AND p.provider = $2 AND p.digest = $3
+	`, args.Space, args.Provider, digestutil.Format(args.Digest)).Scan(&accepting); err != nil {
+		return nil, fmt.Errorf("counting the pieces being accepted that rely on the claim: %w", err)
+	}
+	if accepting > 0 {
+		log.Debug("a stripe being accepted relies on the claim, not releasing")
 		return nil, nil
 	}
 	relied, err := t.blobReliesOn(ctx, space, provider, args.Digest)
@@ -171,12 +193,12 @@ func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunne
 	ctx, cancel := context.WithTimeout(ctx, nodeTimeout)
 	defer cancel()
 	_, inv, rcpt, err := client.Release(ctx, &piriclient.ReleaseRequest{
-		Space:       space,
-		Digest:      args.Digest,
-		Cause:       cause,
-		CauseProofs: causeCt.Delegations(),
-	}, ucanlib.NewContainerProofStore(info.Proofs),
-		invocation.WithMetadata(datamodel.Map{blobcmds.StripeRecordMetadataKey: args.Record}))
+		Space:         space,
+		Digest:        args.Digest,
+		Cause:         cause,
+		CauseProofs:   causeCt.Delegations(),
+		CauseReceipts: causeCt.Receipts(),
+	}, ucanlib.NewContainerProofStore(info.Proofs), options...)
 	if err != nil {
 		var refusal edm.ErrorModel
 		if errors.As(err, &refusal) {

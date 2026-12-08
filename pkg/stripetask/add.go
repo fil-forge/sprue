@@ -206,22 +206,31 @@ func (t *Tasks) storePending(
 	var expires int64
 	var issued, invs []ucan.Invocation
 	var rcpts []ucan.Receipt
-	puts := make([]promise.AwaitOK, 0, len(slots))
+	accepts := make([]promise.AwaitOK, 0, len(slots))
 	for i, slot := range slots {
 		putInv, _, err := httpput.Invoke(pieces[i], add, slot.inv.Task().Link())
 		if err != nil {
 			return nil, fmt.Errorf("issuing the put of slot %d: %w", i, err)
 		}
-		issued = append(issued, putInv)
-		invs = append(invs, slot.inv, putInv)
+		// The task the slot's node is asked to accept the piece with, once
+		// every put is concluded. It is fixed here so that the stripe's
+		// accept can name it: a node records the task that made its claim.
+		slotInv, err := blobcmds.Accept.Invoke(t.id, slot.provider.ID,
+			&blobcmds.AcceptArguments{Space: space, Blob: pieces[i], Put: promise.AwaitOK{Task: putInv.Task().Link()}},
+			invocation.WithAudience(slot.provider.ID), invocation.WithNoNonce())
+		if err != nil {
+			return nil, fmt.Errorf("issuing the accept of slot %d: %w", i, err)
+		}
+		issued = append(issued, putInv, slotInv)
+		invs = append(invs, slot.inv, putInv, slotInv)
 		rcpts = append(rcpts, slot.rcpt)
-		puts = append(puts, promise.AwaitOK{Task: putInv.Task().Link()})
+		accepts = append(accepts, promise.AwaitOK{Task: slotInv.Task().Link()})
 		expires = max(expires, slot.ok.Address.Expires)
 	}
 	// The upload service runs this task itself, once every put is concluded.
-	// The puts make it unique to this add, so it needs no nonce.
+	// The accepts make it unique to this add, so it needs no nonce.
 	accInv, err := stripecmds.Accept.Invoke(t.id, t.id.DID(),
-		&stripecmds.AcceptArguments{Space: space, Put: puts},
+		&stripecmds.AcceptArguments{Space: space, Accept: accepts},
 		invocation.WithAudience(t.id.DID()), invocation.WithNoNonce())
 	if err != nil {
 		return nil, fmt.Errorf("issuing stripe accept: %w", err)

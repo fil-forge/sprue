@@ -75,6 +75,8 @@ type digestlessRelease struct {
 	proofs int
 	// record is the stripe record in the release's metadata.
 	record []byte
+	// receipt is the receipt of the cause, when the request carried it.
+	receipt ucan.Receipt
 }
 
 // digestlessPiri is a storage node that allocates without a digest and, on
@@ -221,6 +223,7 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 				}
 			}
 			rel.proofs = len(meta.Delegations())
+			rel.receipt, _ = meta.Receipt(rel.args.Cause)
 		}
 		var meta ipld.Map
 		if raw := req.Invocation().MetadataBytes(); len(raw) > 0 {

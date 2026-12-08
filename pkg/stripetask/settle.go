@@ -48,7 +48,9 @@ type pendingStripe struct {
 	size   uint64
 	// outcome is the encoded outcome, once it is decided.
 	outcome []byte
-	pieces  []pendingPiece
+	// accepting says a storage node may have accepted a piece of the stripe.
+	accepting bool
+	pieces    []pendingPiece
 }
 
 // pendingPiece is one slot of a pending stripe.
@@ -72,8 +74,8 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	var scheme []byte
 	var size int64
 	err := db.QueryRow(ctx, `
-		SELECT space, accept, scheme, size, outcome FROM stripe_pending WHERE task = $1
-	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome)
+		SELECT space, accept, scheme, size, outcome, accepting FROM stripe_pending WHERE task = $1
+	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -126,7 +128,10 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 
 // slotTasks are the tasks a slot's piece is accepted with.
 type slotTasks struct {
-	put ucan.Invocation
+	// accept is the slot's /blob/accept task, as the stripe's accept names
+	// it.
+	accept cid.Cid
+	put    ucan.Invocation
 	// blob is the piece as the allocation named it.
 	blob blobcmds.BlobSpec
 }
@@ -143,14 +148,31 @@ func (t *Tasks) tasksOf(ctx context.Context, pending *pendingStripe) ([]slotTask
 	if err := accArgs.UnmarshalCBOR(bytes.NewReader(accInv.ArgumentsBytes())); err != nil {
 		return nil, broken("decoding the stripe accept arguments: %w", err)
 	}
-	if len(accArgs.Put) != slots {
-		return nil, broken("the stripe accept names %d puts for %d slots", len(accArgs.Put), slots)
+	if len(accArgs.Accept) != slots {
+		return nil, broken("the stripe accept names %d accepts for %d slots", len(accArgs.Accept), slots)
 	}
 
 	out := make([]slotTasks, slots)
+	acceptTasks := make([]cid.Cid, slots)
+	for i, accept := range accArgs.Accept {
+		acceptTasks[i] = accept.Task
+		out[i].accept = accept.Task
+	}
+	acceptInvs, err := t.agent.GetInvocations(ctx, acceptTasks)
+	if err != nil {
+		return nil, retry("getting the accept invocations: %w", err)
+	}
 	putTasks := make([]cid.Cid, slots)
-	for i, put := range accArgs.Put {
-		putTasks[i] = put.Task
+	for i, task := range acceptTasks {
+		accept, ok := acceptInvs[task]
+		if !ok {
+			return nil, retry("getting the accept invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
+		}
+		var acceptArgs blobcmds.AcceptArguments
+		if err := acceptArgs.UnmarshalCBOR(bytes.NewReader(accept.ArgumentsBytes())); err != nil {
+			return nil, broken("decoding the accept arguments of slot %d: %w", i, err)
+		}
+		putTasks[i] = acceptArgs.Put.Task
 	}
 	putInvs, err := t.agent.GetInvocations(ctx, putTasks)
 	if err != nil {
@@ -300,6 +322,11 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if err != nil {
 		return nil, fmt.Errorf("issuing the stripe accept receipt: %w", err)
 	}
+	if out.failure != nil && pending.accepting {
+		if err := t.releaseAccepted(ctx, ex, pending, rcpt); err != nil {
+			return nil, err
+		}
+	}
 	encoded, err := container.Encode(container.Raw, container.New(
 		container.WithInvocations(out.invs...),
 		container.WithReceipts(append([]ucan.Receipt{rcpt}, out.rcpts...)...),
@@ -316,6 +343,52 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 		return nil, err
 	}
 	return t.publish(ctx, ex, task.Subject, encoded)
+}
+
+// releaseAccepted queues an [ActionRelease] for each piece of a stripe that
+// failed after its nodes were asked to accept, with the task. Which nodes
+// accepted is not always known, so every piece is released: a node that holds
+// no claim made for the stripe has nothing to drop.
+//
+// Each release shows its node the stripe's /stripe/accept and failure, the
+// receipt of that task.
+func (t *Tasks) releaseAccepted(ctx context.Context, ex *taskrunner.Exec, pending *pendingStripe, failure ucan.Receipt) error {
+	accInv, err := t.agent.GetInvocation(ctx, pending.accept)
+	if err != nil {
+		return retry("getting the stripe accept invocation: %w", err)
+	}
+	cause, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(accInv),
+		container.WithReceipts(failure),
+	))
+	if err != nil {
+		return fmt.Errorf("encoding the cause of the releases: %w", err)
+	}
+	var specs []taskrunner.Spec
+	for _, piece := range pending.pieces {
+		if piece.digest == nil {
+			continue
+		}
+		var args bytes.Buffer
+		if err := (&ReleaseArgs{
+			Space:    pending.space.String(),
+			Provider: piece.provider.String(),
+			Digest:   piece.digest,
+			Cause:    cause,
+		}).MarshalCBOR(&args); err != nil {
+			return fmt.Errorf("encoding release arguments: %w", err)
+		}
+		specs = append(specs, taskrunner.Spec{
+			Queue:   taskqueue.SpacePiece,
+			Subject: taskqueue.SpacePieceSubject(pending.space, piece.provider, piece.digest),
+			Action:  ActionRelease,
+			Args:    args.Bytes(),
+		})
+	}
+	if _, err := ex.SubmitAll(ctx, specs); err != nil {
+		return fmt.Errorf("submitting releases: %w", err)
+	}
+	return nil
 }
 
 // publish writes a decided outcome to the agent store, where the receipt is
@@ -368,6 +441,19 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 		return nil, broken("linking the stripe record: %w", err)
 	}
 	log = log.With(zap.Stringer("stripe", stripe))
+
+	// A node may hold a claim for the stripe from here on. That is recorded
+	// before any node is asked, so a release of the same claim leaves it
+	// while the stripe is undecided, and the stripe releases it if it fails.
+	if !pending.accepting {
+		if err := ex.Write(ctx, `UPDATE stripe_pending SET accepting = TRUE WHERE task = $1`, add.String()); err != nil {
+			return nil, err
+		}
+		if err := ex.Checkpoint(ctx); err != nil {
+			return nil, err
+		}
+		pending.accepting = true
+	}
 
 	// From here to the commit nothing else is done for the stripe in this
 	// space.
@@ -588,6 +674,11 @@ func (t *Tasks) acceptPiece(ctx context.Context, space did.DID, piece pendingPie
 			return nil, &refusedError{err}
 		}
 		return nil, err
+	}
+	// The node recorded this task as the one that made its claim, and
+	// releases the claim for a failed stripe only if the stripe names it.
+	if inv.Task().Link() != slot.accept {
+		return nil, broken("the piece was accepted with task %s, and the stripe names %s", inv.Task().Link(), slot.accept)
 	}
 
 	out := &acceptedPiece{site: ok.Site, invs: []ucan.Invocation{inv}, rcpts: []ucan.Receipt{rcpt}}

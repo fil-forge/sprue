@@ -227,8 +227,12 @@ func (w *stripeWorld) send(t *testing.T, inv ucan.Invocation) stripeAddResult {
 	out.accInv = byTask[addOK.Site.Task]
 	require.NotNil(t, out.accInv, "the response carries the promised stripe accept")
 	require.NoError(t, out.accArgs.UnmarshalCBOR(bytes.NewReader(out.accInv.ArgumentsBytes())))
-	for _, put := range out.accArgs.Put {
-		slot := stripeSlotResult{putInv: byTask[put.Task]}
+	for _, accept := range out.accArgs.Accept {
+		acceptInv := byTask[accept.Task]
+		require.NotNil(t, acceptInv, "the response carries the accept of each slot")
+		var acceptArgs blobcmds.AcceptArguments
+		require.NoError(t, acceptArgs.UnmarshalCBOR(bytes.NewReader(acceptInv.ArgumentsBytes())))
+		slot := stripeSlotResult{putInv: byTask[acceptArgs.Put.Task]}
 		require.NotNil(t, slot.putInv, "the response carries each put")
 		require.NoError(t, slot.putArgs.UnmarshalCBOR(bytes.NewReader(slot.putInv.ArgumentsBytes())))
 		slot.allocInv = byTask[slot.putArgs.Destination.Task]
