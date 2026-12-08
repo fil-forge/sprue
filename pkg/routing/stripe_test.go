@@ -94,6 +94,26 @@ func TestSelectStripeProviders(t *testing.T) {
 		require.ErrorIs(t, err, routing.ErrInsufficientFailureDomains)
 	})
 
+	t.Run("counts a candidate listed twice as one node", func(t *testing.T) {
+		providers := spmemory.New()
+		policies := rpmemory.New()
+		svc := routing.NewService(providers, policies, zaptest.NewLogger(t))
+		space, policy := testutil.RandomDID(t), testutil.RandomDID(t)
+		a := addProvider(t, providers, 100, nil).Provider
+		b := addProvider(t, providers, 100, nil).Provider
+		paths := map[did.DID][]string{
+			a: {"us-east", "site-1", "enc-0", "disk-0"},
+			b: {"us-east", "site-1", "enc-1", "disk-0"},
+		}
+		level := uint64(2)
+		require.NoError(t, policies.SetCandidates(ctx, policy, []did.DID{a, a, b, b}, testutil.RandomCID(t), routingpolicy.WithFailureDomains(paths, &level)))
+		require.NoError(t, policies.SetSpacePolicy(ctx, space, policy, testutil.RandomCID(t)))
+
+		// Two nodes cannot hold four slots, however often they are listed.
+		_, err := svc.SelectStripeProviders(ctx, space, 4, 2)
+		require.ErrorIs(t, err, routing.ErrInsufficientFailureDomains)
+	})
+
 	t.Run("fails when the policy sets no level", func(t *testing.T) {
 		providers := spmemory.New()
 		policies := rpmemory.New()

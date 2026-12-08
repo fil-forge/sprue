@@ -73,9 +73,15 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 	}
 
 	// Whether the policy can hold the stripe at all is a question of its
-	// candidates, whichever of them are taking data now.
+	// candidates, whichever of them are taking data now. A candidate listed
+	// twice is still one node.
 	all := make([]stripeNode, 0, len(policy.Candidates))
+	listed := make(map[did.DID]struct{}, len(policy.Candidates))
 	for _, c := range policy.Candidates {
+		if _, ok := listed[c]; ok {
+			continue
+		}
+		listed[c] = struct{}{}
 		domain, ok := failureDomain(policy.Paths[c], *policy.Level)
 		if !ok {
 			log.Error("routing policy candidate has no failure domain at the policy's level", zap.Stringer("candidate", c))
