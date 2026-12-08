@@ -40,8 +40,7 @@ func (s *Store) AddPending(ctx context.Context, pending stripe.Pending) error {
 	if _, ok := s.pending[pending.Task]; ok {
 		return stripe.ErrPendingExists
 	}
-	pending.Pieces = slices.Clone(pending.Pieces)
-	s.pending[pending.Task] = pending
+	s.pending[pending.Task] = clonePending(pending)
 	return nil
 }
 
@@ -52,8 +51,7 @@ func (s *Store) GetPending(ctx context.Context, task cid.Cid) (stripe.Pending, e
 	if !ok {
 		return stripe.Pending{}, stripe.ErrPendingNotFound
 	}
-	pending.Pieces = slices.Clone(pending.Pieces)
-	return pending, nil
+	return clonePending(pending), nil
 }
 
 func (s *Store) AcceptPiece(ctx context.Context, task cid.Cid, slot int, digest multihash.Multihash) (stripe.Pending, error) {
@@ -69,9 +67,8 @@ func (s *Store) AcceptPiece(ctx context.Context, task cid.Cid, slot int, digest 
 	if existing := pending.Pieces[slot].Digest; existing != nil && !bytes.Equal(existing, digest) {
 		return stripe.Pending{}, stripe.ErrPieceAccepted
 	}
-	pending.Pieces[slot].Digest = digest
-	pending.Pieces = slices.Clone(pending.Pieces)
-	return pending, nil
+	pending.Pieces[slot].Digest = slices.Clone(digest)
+	return clonePending(pending), nil
 }
 
 func (s *Store) RemovePending(ctx context.Context, task cid.Cid) (stripe.Pending, error) {
@@ -135,8 +132,32 @@ func (s *Store) Remove(ctx context.Context, space did.DID, link cid.Cid) (stripe
 	return stored, nil
 }
 
+// The store shares no memory with its callers: what it is given and what it
+// returns are copies, digests and scheme parameters included.
+
 func clone(s stripe.Stripe) stripe.Stripe {
 	s.Record = slices.Clone(s.Record)
-	s.Pieces = slices.Clone(s.Pieces)
+	s.Pieces = clonePieces(s.Pieces)
 	return s
+}
+
+func clonePending(p stripe.Pending) stripe.Pending {
+	if rs := p.Scheme.ReedSolomon; rs != nil {
+		params := *rs
+		p.Scheme.ReedSolomon = &params
+	}
+	if copies := p.Scheme.Copies; copies != nil {
+		params := *copies
+		p.Scheme.Copies = &params
+	}
+	p.Pieces = clonePieces(p.Pieces)
+	return p
+}
+
+func clonePieces(pieces []stripe.Piece) []stripe.Piece {
+	cloned := make([]stripe.Piece, len(pieces))
+	for i, piece := range pieces {
+		cloned[i] = stripe.Piece{Provider: piece.Provider, Digest: slices.Clone(piece.Digest)}
+	}
+	return cloned
 }
