@@ -36,6 +36,7 @@ import (
 	"github.com/fil-forge/ucantone/errors"
 	"github.com/fil-forge/ucantone/errors/datamodel"
 	"github.com/fil-forge/ucantone/execution"
+	ipld "github.com/fil-forge/ucantone/ipld/datamodel"
 	"github.com/fil-forge/ucantone/server"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
@@ -63,6 +64,18 @@ type digestlessAccept struct {
 	putReceipt ucan.Receipt
 }
 
+// digestlessRelease is one /blob/release the node received.
+type digestlessRelease struct {
+	args blobcmds.ReleaseArguments
+	// cause is the invocation the release names as its cause, when the
+	// request carried it.
+	cause ucan.Invocation
+	// proofs counts the delegations the request carried.
+	proofs int
+	// record is the stripe record in the release's metadata.
+	record []byte
+}
+
 // digestlessPiri is a storage node that allocates without a digest and, on
 // accept, takes the digest from the /http/put receipt in the request.
 type digestlessPiri struct {
@@ -87,6 +100,7 @@ type digestlessPiri struct {
 	allocates []blobcmds.AllocateArguments
 	accepts   []digestlessAccept
 	rejects   []blobcmds.RejectArguments
+	releases  []digestlessRelease
 }
 
 func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestlessPiri {
@@ -177,6 +191,32 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		return res.SetSuccess(&blobcmds.RejectOK{})
 	}))
 
+	srv.Handle(blobcmds.Release.Command, blobcmds.Release.Handler(func(
+		req *binding.Request[*blobcmds.ReleaseArguments],
+		res *binding.Response[*blobcmds.ReleaseOK],
+	) error {
+		rel := digestlessRelease{args: *req.Task().Arguments()}
+		if meta := req.Metadata(); meta != nil {
+			for _, inv := range meta.Invocations() {
+				if inv.Task().Link() == rel.args.Cause {
+					rel.cause = inv
+				}
+			}
+			rel.proofs = len(meta.Delegations())
+		}
+		var meta ipld.Map
+		if raw := req.Invocation().MetadataBytes(); len(raw) > 0 {
+			if err := meta.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
+				return err
+			}
+			rel.record, _ = meta[blobcmds.StripeRecordMetadataKey].([]byte)
+		}
+		p.mu.Lock()
+		p.releases = append(p.releases, rel)
+		p.mu.Unlock()
+		return res.SetSuccess(&blobcmds.ReleaseOK{})
+	}))
+
 	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p.unavailable.Load() > 0 {
 			p.unavailable.Add(-1)
@@ -200,6 +240,12 @@ func (p *digestlessPiri) Accepts() []digestlessAccept {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]digestlessAccept(nil), p.accepts...)
+}
+
+func (p *digestlessPiri) Releases() []digestlessRelease {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]digestlessRelease(nil), p.releases...)
 }
 
 func (p *digestlessPiri) Rejects() []blobcmds.RejectArguments {

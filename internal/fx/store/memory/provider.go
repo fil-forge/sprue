@@ -53,6 +53,7 @@ var Module = fx.Module("memory-store",
 		NewStripeStore,
 		NewStripePutRecorder,
 		NewStripeExpirer,
+		NewStripeRemover,
 		NewSubscriptionStore,
 		NewUploadStore,
 	),
@@ -99,6 +100,11 @@ func NewStripePutRecorder() stripetask.PutRecorder {
 // NewStripeExpirer stands in for the stripe tasks too: it fails every
 // /stripe/add, since a stripe cannot be stored without them.
 func NewStripeExpirer() stripetask.Expirer {
+	return stripetask.Unavailable{}
+}
+
+// NewStripeRemover removes nothing: this backend holds no stripes.
+func NewStripeRemover() stripetask.Remover {
 	return stripetask.Unavailable{}
 }
 

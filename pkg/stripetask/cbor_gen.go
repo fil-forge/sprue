@@ -592,3 +592,184 @@ func (t *HoldArgs) UnmarshalCBOR(r io.Reader) (err error) {
 
 	return nil
 }
+func (t *RemoveArgs) MarshalCBOR(w io.Writer) error {
+	if t == nil {
+		_, err := w.Write(cbg.CborNull)
+		return err
+	}
+
+	cw := cbg.NewCborWriter(w)
+
+	if _, err := cw.Write([]byte{163}); err != nil {
+		return err
+	}
+
+	// t.Cause ([]uint8) (slice)
+	if len("cause") > 8192 {
+		return xerrors.Errorf("Value in field \"cause\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("cause"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("cause")); err != nil {
+		return err
+	}
+
+	if len(t.Cause) > 2097152 {
+		return xerrors.Errorf("Byte array in field t.Cause was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.Cause))); err != nil {
+		return err
+	}
+
+	if _, err := cw.Write(t.Cause); err != nil {
+		return err
+	}
+
+	// t.Space (string) (string)
+	if len("space") > 8192 {
+		return xerrors.Errorf("Value in field \"space\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("space"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("space")); err != nil {
+		return err
+	}
+
+	if len(t.Space) > 8192 {
+		return xerrors.Errorf("Value in field t.Space was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Space))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string(t.Space)); err != nil {
+		return err
+	}
+
+	// t.Stripe (string) (string)
+	if len("stripe") > 8192 {
+		return xerrors.Errorf("Value in field \"stripe\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("stripe"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("stripe")); err != nil {
+		return err
+	}
+
+	if len(t.Stripe) > 8192 {
+		return xerrors.Errorf("Value in field t.Stripe was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Stripe))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string(t.Stripe)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (t *RemoveArgs) UnmarshalCBOR(r io.Reader) (err error) {
+	*t = RemoveArgs{}
+
+	cr := cbg.NewCborReader(r)
+
+	maj, extra, err := cr.ReadHeader()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+	}()
+
+	if maj != cbg.MajMap {
+		return fmt.Errorf("cbor input should be of type map")
+	}
+
+	if extra > cbg.MaxLength {
+		return fmt.Errorf("RemoveArgs: map struct too large (%d)", extra)
+	}
+
+	n := extra
+
+	nameBuf := make([]byte, 6)
+	for i := uint64(0); i < n; i++ {
+		nameLen, ok, err := cbg.ReadFullStringIntoBuf(cr, nameBuf, 8192)
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			// Field doesn't exist on this type, so ignore it
+			if err := cbg.ScanForLinks(cr, func(cid.Cid) {}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		switch string(nameBuf[:nameLen]) {
+		// t.Cause ([]uint8) (slice)
+		case "cause":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+
+			if extra > 2097152 {
+				return fmt.Errorf("t.Cause: byte array too large (%d)", extra)
+			}
+			if maj != cbg.MajByteString {
+				return fmt.Errorf("expected byte array")
+			}
+
+			if extra > 0 {
+				t.Cause = make([]uint8, extra)
+			}
+
+			if _, err := io.ReadFull(cr, t.Cause); err != nil {
+				return err
+			}
+
+			// t.Space (string) (string)
+		case "space":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 8192)
+				if err != nil {
+					return err
+				}
+
+				t.Space = string(sval)
+			}
+			// t.Stripe (string) (string)
+		case "stripe":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 8192)
+				if err != nil {
+					return err
+				}
+
+				t.Stripe = string(sval)
+			}
+
+		default:
+			// Field doesn't exist on this type, so ignore it
+			if err := cbg.ScanForLinks(r, func(cid.Cid) {}); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}

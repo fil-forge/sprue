@@ -18,10 +18,15 @@ import (
 	pgstripe "github.com/fil-forge/sprue/pkg/store/stripe/postgres"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
+	"github.com/fil-forge/ucantone/did"
 	edm "github.com/fil-forge/ucantone/errors/datamodel"
+	"github.com/fil-forge/ucantone/execution"
 	"github.com/fil-forge/ucantone/ipld/datamodel"
+	"github.com/fil-forge/ucantone/server"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
+	"github.com/fil-forge/ucantone/ucan/delegation"
+	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
@@ -35,6 +40,7 @@ type stripePutWorld struct {
 	*stripeWorld
 	blobReg  *blob_registry.Store
 	conclude ConclusionHandler
+	remove   server.Route
 	runner   *taskrunner.Runner
 }
 
@@ -60,6 +66,7 @@ func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 	require.NoError(t, runner.Start(t.Context()))
 	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
 	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, tasks, logger)
+	w.remove = NewStripeRemoveHandler(tasks, logger)
 	return w
 }
 
@@ -79,6 +86,31 @@ func (w *stripePutWorld) expire(t *testing.T, add stripeAddResult) {
 	require.Len(t, due[subject], 1, "the stripe has one deadline")
 	_, err = w.runner.Wait(t.Context(), taskqueue.Stripe, due[subject][0])
 	require.NoError(t, err)
+}
+
+// removeStripe invokes /stripe/remove on a space with a delegation from the
+// space, and returns the invocation and its receipt.
+func (w *stripePutWorld) removeStripe(t *testing.T, space ucan.Issuer, link cid.Cid) (ucan.Invocation, ucan.Receipt) {
+	t.Helper()
+	proof := testutil.Must(delegation.Delegate(space, testutil.Alice.DID(), space.DID(), stripecmds.Remove.Command, delegation.WithNoExpiration()))(t)
+	inv := testutil.Must(stripecmds.Remove.Invoke(testutil.Alice, space.DID(), &stripecmds.RemoveArguments{Stripe: link},
+		invocation.WithAudience(w.uploadService.DID()), invocation.WithProofs(proof.Link())))(t)
+	req := execution.NewRequest(t.Context(), inv, execution.WithDelegations(proof))
+	res := testutil.Must(execution.NewResponse(inv.Task().Link(), execution.WithIssuer(w.uploadService)))(t)
+	require.NoError(t, w.remove.Handler([]execution.Batch{{Request: req, Response: res}}))
+	return inv, res.Receipt()
+}
+
+// releases returns the /blob/release invocations the nodes received, by
+// node.
+func (w *stripePutWorld) releases() map[did.DID][]digestlessRelease {
+	out := map[did.DID][]digestlessRelease{}
+	for id, node := range w.nodes {
+		if rels := node.Releases(); len(rels) > 0 {
+			out[id] = rels
+		}
+	}
+	return out
 }
 
 // put is the conclusion of slot's /http/put, reporting digest. A nil digest
@@ -401,5 +433,95 @@ func TestStripeAccept(t *testing.T) {
 		for slot, piece := range stored.Pieces {
 			require.Equal(t, first.slots[slot].provider, piece.Provider)
 		}
+	})
+}
+
+func TestStripeRemove(t *testing.T) {
+	ctx := t.Context()
+	// store adds a copies stripe of three and concludes its puts.
+	store := func(t *testing.T, w *stripePutWorld, digest multihash.Multihash) (stripeAddResult, stripecmds.AcceptOK) {
+		t.Helper()
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		return add, w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+	}
+
+	t.Run("removes the stripe and releases every piece", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		add, ok := store(t, w, digest)
+		stored, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
+		require.NoError(t, err)
+
+		inv, rcpt := w.removeStripe(t, w.space, ok.Stripe)
+		require.False(t, rcpt.Out().IsErr())
+		_, err = w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
+		require.ErrorIs(t, err, stripe.ErrStripeNotFound)
+
+		// Each node is shown the removal, its proof and the stripe record.
+		released := w.releases()
+		require.Len(t, released, 3)
+		for _, slot := range add.slots {
+			rels := released[slot.provider]
+			require.Len(t, rels, 1)
+			require.Equal(t, w.space.DID(), rels[0].args.Space)
+			require.Equal(t, digest, rels[0].args.Digest)
+			require.Equal(t, inv.Task().Link(), rels[0].args.Cause)
+			require.NotNil(t, rels[0].cause, "the request carries the %s invocation", stripecmds.Remove.Command)
+			require.Equal(t, inv.Link(), rels[0].cause.Link())
+			require.GreaterOrEqual(t, rels[0].proofs, 2, "the request carries the proof of the removal")
+			require.Equal(t, stored.Record, rels[0].record)
+			var record stripecmds.Record
+			require.NoError(t, record.UnmarshalCBOR(bytes.NewReader(rels[0].record)))
+			require.Equal(t, ok.Stripe, testutil.Must(record.Link())(t))
+		}
+
+		// Removing it again succeeds and releases nothing more.
+		_, rcpt = w.removeStripe(t, w.space, ok.Stripe)
+		require.False(t, rcpt.Out().IsErr())
+		for _, rels := range w.releases() {
+			require.Len(t, rels, 1)
+		}
+	})
+
+	t.Run("succeeds for a stripe the space does not hold", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		_, ok := store(t, w, testutil.RandomMultihash(t))
+
+		_, rcpt := w.removeStripe(t, w.space, testutil.RandomCID(t))
+		require.False(t, rcpt.Out().IsErr())
+		// Another space removing the same link leaves this space's stripe.
+		_, rcpt = w.removeStripe(t, w.unrouted, ok.Stripe)
+		require.False(t, rcpt.Out().IsErr())
+
+		require.Empty(t, w.releases())
+		_, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
+		require.NoError(t, err)
+	})
+
+	t.Run("removes the stripe when a node cannot be reached", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add, ok := store(t, w, testutil.RandomMultihash(t))
+		w.nodes[add.slots[0].provider].unavailable.Store(1)
+
+		_, rcpt := w.removeStripe(t, w.space, ok.Stripe)
+		require.False(t, rcpt.Out().IsErr())
+		_, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
+		require.ErrorIs(t, err, stripe.ErrStripeNotFound)
+		require.Len(t, w.releases(), 2)
+	})
+
+	t.Run("stores a stripe afresh after it was removed", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		_, first := store(t, w, digest)
+		w.removeStripe(t, w.space, first.Stripe)
+
+		add, second := store(t, w, digest)
+		require.Equal(t, first.Stripe, second.Stripe)
+		require.Equal(t, 6, w.accepts(), "the pieces are accepted again")
+		stored, err := w.stripes.Get(ctx, w.space.DID(), second.Stripe)
+		require.NoError(t, err)
+		require.Equal(t, add.inv.Task().Link(), stored.Cause)
+		require.Empty(t, w.rejects())
 	})
 }

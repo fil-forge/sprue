@@ -121,7 +121,7 @@ func newStripeWorldOn(t *testing.T, stripes stripe.Store, expirer stripetask.Exp
 			node.expires = time.Now().Add(time.Hour).Unix()
 			id := node.provider.DID()
 			var proofs []ucan.Delegation
-			for _, cmd := range []ucan.Command{blobcmds.Allocate.Command, blobcmds.Accept.Command, blobcmds.Reject.Command} {
+			for _, cmd := range []ucan.Command{blobcmds.Allocate.Command, blobcmds.Accept.Command, blobcmds.Reject.Command, blobcmds.Release.Command} {
 				proofs = append(proofs, testutil.Must(delegation.Delegate(
 					node.provider, uploadService.DID(), id, cmd, delegation.WithNoExpiration()))(t))
 			}
