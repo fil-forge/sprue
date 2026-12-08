@@ -65,6 +65,11 @@ CREATE TABLE stripe_piece (
     PRIMARY KEY (space, stripe, slot),
     FOREIGN KEY (space, stripe) REFERENCES stripe (space, stripe) ON DELETE CASCADE
 );
+
+-- Finds the pieces of a space's stripes by digest, and with the provider the
+-- pieces that rely on one storage node's claim, which are counted before the
+-- claim is released.
+CREATE INDEX stripe_piece_claim ON stripe_piece (space, digest, provider);
 -- +goose StatementEnd
 
 -- +goose Down
