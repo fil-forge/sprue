@@ -87,6 +87,11 @@ type digestlessPiri struct {
 	unsupported bool
 	// refuse makes every allocation fail.
 	refuse bool
+	// noAddress makes every allocation succeed with no address to send to.
+	noAddress bool
+	// before, when set, is called with the command of each allocate, accept
+	// and release before the node handles it.
+	before func(cmd ucan.Command)
 	// expires is the expiry the node gives its allocations, in Unix seconds.
 	expires int64
 	// claimContent, when set, is the content the location commitment names in
@@ -120,6 +125,9 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		req *binding.Request[*blobcmds.AllocateArguments],
 		res *binding.Response[*blobcmds.AllocateOK],
 	) error {
+		if p.before != nil {
+			p.before(blobcmds.Allocate.Command)
+		}
 		args := req.Task().Arguments()
 		p.mu.Lock()
 		p.allocates = append(p.allocates, *args)
@@ -129,6 +137,9 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		}
 		if p.refuse {
 			return res.SetFailure(errors.New("AllocationRefused", "node is not taking data"))
+		}
+		if p.noAddress {
+			return res.SetSuccess(&blobcmds.AllocateOK{Size: args.Blob.Size()})
 		}
 		return res.SetSuccess(&blobcmds.AllocateOK{
 			Size:    args.Blob.Size(),
@@ -140,6 +151,9 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		req *binding.Request[*blobcmds.AcceptArguments],
 		res *binding.Response[*blobcmds.AcceptOK],
 	) error {
+		if p.before != nil {
+			p.before(blobcmds.Accept.Command)
+		}
 		args := req.Task().Arguments()
 		acc := digestlessAccept{task: req.Task().Link(), args: *args}
 		for _, inv := range req.Metadata().Invocations() {
@@ -196,6 +210,9 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		req *binding.Request[*blobcmds.ReleaseArguments],
 		res *binding.Response[*blobcmds.ReleaseOK],
 	) error {
+		if p.before != nil {
+			p.before(blobcmds.Release.Command)
+		}
 		rel := digestlessRelease{args: *req.Task().Arguments()}
 		if meta := req.Metadata(); meta != nil {
 			for _, inv := range meta.Invocations() {

@@ -29,10 +29,10 @@ const (
 	// AcceptGrace is how long past the expiry of its last allocation a
 	// pending stripe is kept, for accepts in flight.
 	AcceptGrace = 5 * time.Minute
-	// allocateWait is how long a /stripe/add waits for its turn. An add
-	// whose caller has gone is not run later, when nobody would send its
-	// pieces.
+	// allocateWait is the longest a /stripe/add waits for its turn.
 	allocateWait = time.Minute
+	// cancelTimeout is how long cancelling an abandoned add may take.
+	cancelTimeout = 5 * time.Second
 )
 
 // allocateFailures are the reasons a stripe cannot be allocated that a
@@ -80,8 +80,12 @@ func (t *Tasks) Allocate(ctx context.Context, add cid.Cid, space did.DID, args *
 	if err := (&AllocateArgs{Space: space.String(), Arguments: arguments.Bytes()}).MarshalCBOR(&taskArgs); err != nil {
 		return Allocation{}, fmt.Errorf("encoding allocate arguments: %w", err)
 	}
+	// The add does not start once its caller's own deadline has passed.
 	expires := time.Now().Add(allocateWait)
-	out, err := t.runner.Run(ctx, taskrunner.Spec{
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expires) {
+		expires = deadline
+	}
+	id, out, err := t.runner.RunTask(ctx, taskrunner.Spec{
 		Queue:   taskqueue.Stripe,
 		Subject: taskqueue.StripeSubject(add),
 		Action:  ActionAllocate,
@@ -89,6 +93,17 @@ func (t *Tasks) Allocate(ctx context.Context, add cid.Cid, space did.DID, args *
 		Expires: &expires,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			// The caller has gone and the task stays queued. An add that has
+			// not started is cancelled, so no worker allocates pieces that
+			// nobody will send. One that has started runs on.
+			cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
+			defer cancel()
+			if cerr := t.runner.Cancel(cancelCtx, taskqueue.Stripe, id); cerr != nil {
+				t.log.Warn("failed to cancel a stripe add whose caller has gone",
+					zap.Stringer("cause", add), zap.Error(cerr))
+			}
+		}
 		return Allocation{}, fmt.Errorf("allocating stripe: %w", err)
 	}
 	var result AllocateResult
