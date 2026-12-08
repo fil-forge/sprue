@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"bytes"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fil-forge/libforge/attestation/didmailto"
@@ -76,6 +78,10 @@ type digestlessPiri struct {
 	// claimContent, when set, is the content the location commitment names in
 	// place of the digest the put receipt reports.
 	claimContent multihash.Multihash
+	// refuseAccept makes every accept fail.
+	refuseAccept bool
+	// unavailable is how many more requests the node answers with a 503.
+	unavailable atomic.Int32
 
 	mu        sync.Mutex
 	allocates []blobcmds.AllocateArguments
@@ -131,6 +137,9 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		p.accepts = append(p.accepts, acc)
 		p.mu.Unlock()
 
+		if p.refuseAccept {
+			return res.SetFailure(errors.New("AcceptRefused", "node does not hold the bytes"))
+		}
 		if acc.putReceipt == nil {
 			return res.SetFailure(errors.New("MissingPutReceipt", "no %s receipt in the request", httpcmds.Put.Command))
 		}
@@ -168,7 +177,14 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		return res.SetSuccess(&blobcmds.RejectOK{})
 	}))
 
-	httpSrv := httptest.NewServer(srv)
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p.unavailable.Load() > 0 {
+			p.unavailable.Add(-1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
 	t.Cleanup(httpSrv.Close)
 	p.url = testutil.Must(url.Parse(httpSrv.URL))(t)
 	return p

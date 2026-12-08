@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
 	"testing"
 
 	httpcmds "github.com/fil-forge/libforge/commands/http"
@@ -10,12 +12,15 @@ import (
 	blob_registry "github.com/fil-forge/sprue/pkg/store/blob_registry/memory"
 	metrics_store "github.com/fil-forge/sprue/pkg/store/metrics/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
 	pgstripe "github.com/fil-forge/sprue/pkg/store/stripe/postgres"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
+	edm "github.com/fil-forge/ucantone/errors/datamodel"
 	"github.com/fil-forge/ucantone/ipld/datamodel"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/receipt"
+	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
@@ -29,22 +34,23 @@ type stripePutWorld struct {
 	conclude ConclusionHandler
 }
 
-func newStripePutWorld(t *testing.T) *stripePutWorld {
+// newStripePutWorld starts a node in each of enclosures enclosures.
+func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
 	pool := testPostgres(t)
 	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(), Logger: logger})
 	require.NoError(t, err)
-	tasks, err := stripetask.New(runner)
+
+	w := &stripePutWorld{
+		stripeWorld: newStripeWorldOn(t, pgstripe.New(pool), enclosures, 1),
+		blobReg:     blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
+	}
+	tasks, err := stripetask.New(runner, w.uploadService, w.router, w.nodeProvider, w.agentStore, logger)
 	require.NoError(t, err)
 	require.NoError(t, runner.Migrate(t.Context()))
 	require.NoError(t, runner.Start(t.Context()))
-	t.Cleanup(func() { _ = runner.Stop(t.Context()) })
-
-	w := &stripePutWorld{
-		stripeWorld: newStripeWorldOn(t, pgstripe.New(pool), 3, 1),
-		blobReg:     blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
-	}
+	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
 	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, tasks, logger)
 	return w
 }
@@ -64,7 +70,61 @@ func (w *stripePutWorld) put(t *testing.T, add stripeAddResult, slot int, digest
 	return Conclusion{Invocation: add.slots[slot].putInv, Receipt: rcpt}
 }
 
-// accepts counts the /blob/accept invocations the nodes received.
+// putAll concludes every put of a stripe together, slot i reporting
+// digests[i], and returns the response.
+func (w *stripePutWorld) putAll(t *testing.T, add stripeAddResult, digests []multihash.Multihash) ucan.Container {
+	t.Helper()
+	conclusions := make([]Conclusion, len(digests))
+	for slot, digest := range digests {
+		conclusions[slot] = w.put(t, add, slot, digest)
+	}
+	meta, err := w.conclude.Handler(t.Context(), conclusions)
+	require.NoError(t, err)
+	return meta
+}
+
+// accepted returns the success of the stripe's /stripe/accept receipt in a
+// conclude response, which must also be the receipt stored under the task.
+func (w *stripePutWorld) accepted(t *testing.T, add stripeAddResult, meta ucan.Container) stripecmds.AcceptOK {
+	t.Helper()
+	rcpt := w.acceptReceipt(t, add, meta)
+	o, x := rcpt.Out().Unpack()
+	require.False(t, rcpt.Out().IsErr(), "stripe accept failed: %s", x)
+	var ok stripecmds.AcceptOK
+	require.NoError(t, ok.UnmarshalCBOR(bytes.NewReader(o)))
+	return ok
+}
+
+// refused returns the name of the failure of the stripe's /stripe/accept
+// receipt in a conclude response.
+func (w *stripePutWorld) refused(t *testing.T, add stripeAddResult, meta ucan.Container) string {
+	t.Helper()
+	rcpt := w.acceptReceipt(t, add, meta)
+	_, x := rcpt.Out().Unpack()
+	require.True(t, rcpt.Out().IsErr(), "stripe accept succeeded")
+	var model edm.ErrorModel
+	require.NoError(t, model.UnmarshalCBOR(bytes.NewReader(x)))
+	return model.ErrorName
+}
+
+func (w *stripePutWorld) acceptReceipt(t *testing.T, add stripeAddResult, meta ucan.Container) ucan.Receipt {
+	t.Helper()
+	require.NotNil(t, meta, "the response carries the stripe accept receipt")
+	task := add.accInv.Task().Link()
+	rcpt, ok := meta.Receipt(task)
+	require.True(t, ok, "the response carries the stripe accept receipt")
+	require.Equal(t, w.uploadService.DID(), rcpt.Issuer())
+	stored, err := w.agentStore.GetReceipt(t.Context(), task)
+	require.NoError(t, err, "the receipt is stored under its task")
+	require.Equal(t, rcpt.Link(), stored.Link())
+	// A settled stripe is no longer pending.
+	_, err = w.stripes.GetPending(t.Context(), add.inv.Task().Link())
+	require.ErrorIs(t, err, stripe.ErrPendingNotFound)
+	return rcpt
+}
+
+// accepts counts the /blob/accept invocations the nodes received, and
+// rejects the allocations they were asked to drop.
 func (w *stripePutWorld) accepts() int {
 	n := 0
 	for _, node := range w.nodes {
@@ -73,72 +133,195 @@ func (w *stripePutWorld) accepts() int {
 	return n
 }
 
-func TestStripePuts(t *testing.T) {
-	copies := stripecmds.Copies(3)
+func (w *stripePutWorld) rejects() map[cid.Cid]bool {
+	rejected := map[cid.Cid]bool{}
+	for _, node := range w.nodes {
+		for _, reject := range node.Rejects() {
+			rejected[reject.Allocation] = true
+		}
+	}
+	return rejected
+}
 
-	t.Run("records each concluded put against its slot and accepts nothing", func(t *testing.T) {
-		w := newStripePutWorld(t)
-		add := w.addStripe(t, copies, 1024)
+func TestStripeAccept(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("accepts nothing until every put is concluded, then stores the stripe", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
 		require.Len(t, add.slots, 3)
 		digests := []multihash.Multihash{testutil.RandomMultihash(t), testutil.RandomMultihash(t), testutil.RandomMultihash(t)}
 
 		// One put on its own, then the other two together.
-		meta, err := w.conclude.Handler(t.Context(), []Conclusion{w.put(t, add, 1, digests[1])})
+		meta, err := w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 1, digests[1])})
 		require.NoError(t, err)
 		require.Nil(t, meta)
-		pending, err := w.stripes.GetPending(t.Context(), add.inv.Task().Link())
+		pending, err := w.stripes.GetPending(ctx, add.inv.Task().Link())
 		require.NoError(t, err)
-		require.False(t, pending.Complete())
 		require.Nil(t, pending.Pieces[0].Digest)
 		require.Equal(t, digests[1], pending.Pieces[1].Digest)
+		require.Zero(t, w.accepts(), "nothing is accepted while puts are outstanding")
 
-		_, err = w.conclude.Handler(t.Context(), []Conclusion{w.put(t, add, 0, digests[0]), w.put(t, add, 2, digests[2])})
+		meta, err = w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 0, digests[0]), w.put(t, add, 2, digests[2])})
 		require.NoError(t, err)
-		pending, err = w.stripes.GetPending(t.Context(), add.inv.Task().Link())
+		ok := w.accepted(t, add, meta)
+
+		record := testutil.Must(stripecmds.RecordFor(stripecmds.ReedSolomon(2, 1, 4), 10, digests))(t)
+		require.Equal(t, testutil.Must(record.Link())(t), ok.Stripe)
+		require.Len(t, ok.Site, 3)
+		byLink := map[cid.Cid]ucan.Invocation{}
+		for _, inv := range meta.Invocations() {
+			byLink[inv.Link()] = inv
+		}
+		for slot, site := range ok.Site {
+			require.NoError(t, checkLocationContent(byLink[site], digests[slot]), "slot %d", slot)
+		}
+
+		stored, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
 		require.NoError(t, err)
-		require.True(t, pending.Complete())
-		for slot, piece := range pending.Pieces {
+		require.Equal(t, add.inv.Task().Link(), stored.Cause)
+		var encoded bytes.Buffer
+		require.NoError(t, record.MarshalCBOR(&encoded))
+		require.Equal(t, encoded.Bytes(), stored.Record)
+		for slot, piece := range stored.Pieces {
+			require.Equal(t, add.slots[slot].provider, piece.Provider)
 			require.Equal(t, digests[slot], piece.Digest)
-			require.False(t, piece.Failed)
+			require.Len(t, w.nodes[piece.Provider].Accepts(), 1)
 		}
 
 		// A piece is not a blob of the space.
-		require.Zero(t, w.accepts(), "no piece is accepted as a blob")
 		for _, digest := range digests {
-			_, err := w.blobReg.Get(t.Context(), w.space.DID(), digest)
+			_, err := w.blobReg.Get(ctx, w.space.DID(), digest)
 			require.Error(t, err, "no piece is listed in the space")
 		}
+		require.Empty(t, w.rejects())
+
+		// Concluding a put again changes nothing.
+		meta, err = w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 0, digests[0])})
+		require.NoError(t, err)
+		require.Nil(t, meta)
+		require.Equal(t, 3, w.accepts())
 	})
 
 	t.Run("keeps the first report for a slot", func(t *testing.T) {
-		w := newStripePutWorld(t)
-		add := w.addStripe(t, copies, 1024)
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
 		first := testutil.RandomMultihash(t)
 
 		for _, digest := range []multihash.Multihash{first, testutil.RandomMultihash(t), nil} {
-			_, err := w.conclude.Handler(t.Context(), []Conclusion{w.put(t, add, 0, digest)})
+			_, err := w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 0, digest)})
 			require.NoError(t, err)
 		}
-		pending, err := w.stripes.GetPending(t.Context(), add.inv.Task().Link())
+		pending, err := w.stripes.GetPending(ctx, add.inv.Task().Link())
 		require.NoError(t, err)
 		require.Equal(t, first, pending.Pieces[0].Digest)
 		require.False(t, pending.Pieces[0].Failed)
 	})
 
-	t.Run("records a failed put and a put with no usable digest as failed", func(t *testing.T) {
-		w := newStripePutWorld(t)
-		add := w.addStripe(t, copies, 1024)
+	t.Run("fails with PutFailed when a put failed or reports no usable digest", func(t *testing.T) {
 		wrongCode := testutil.Must(multihash.Sum([]byte("data"), multihash.SHA2_512, -1))(t)
+		for _, bad := range []multihash.Multihash{nil, wrongCode} {
+			w := newStripePutWorld(t, 3)
+			add := w.addStripe(t, stripecmds.Copies(3), 1024)
+			digest := testutil.RandomMultihash(t)
 
-		_, err := w.conclude.Handler(t.Context(), []Conclusion{w.put(t, add, 0, nil), w.put(t, add, 1, wrongCode)})
-		require.NoError(t, err)
-		pending, err := w.stripes.GetPending(t.Context(), add.inv.Task().Link())
-		require.NoError(t, err)
-		require.True(t, pending.Pieces[0].Failed)
-		require.True(t, pending.Pieces[1].Failed)
-		require.Nil(t, pending.Pieces[1].Digest)
-		require.False(t, pending.Pieces[2].Failed)
-		require.False(t, pending.Complete())
+			meta := w.putAll(t, add, []multihash.Multihash{digest, bad, digest})
+			require.Equal(t, stripecmds.PutFailedErrorName, w.refused(t, add, meta))
+			require.Zero(t, w.accepts())
+			rejected := w.rejects()
+			for _, slot := range add.slots {
+				require.True(t, rejected[slot.allocInv.Task().Link()], "every allocation is rejected")
+			}
+		}
+	})
+
+	t.Run("fails with DigestMismatch when copies differ", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		digest := testutil.RandomMultihash(t)
+
+		meta := w.putAll(t, add, []multihash.Multihash{digest, digest, testutil.RandomMultihash(t)})
+		require.Equal(t, stripecmds.DigestMismatchErrorName, w.refused(t, add, meta))
 		require.Zero(t, w.accepts())
+		require.Len(t, w.rejects(), 3)
+	})
+
+	t.Run("fails with PieceNotAccepted when a node does not accept its piece", func(t *testing.T) {
+		for name, breakNode := range map[string]func(*digestlessPiri){
+			"refuses":                  func(node *digestlessPiri) { node.refuseAccept = true },
+			"commits to other content": func(node *digestlessPiri) { node.claimContent = testutil.RandomMultihash(t) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				w := newStripePutWorld(t, 3)
+				add := w.addStripe(t, stripecmds.Copies(3), 1024)
+				breakNode(w.nodes[add.slots[1].provider])
+				digest := testutil.RandomMultihash(t)
+
+				meta := w.putAll(t, add, []multihash.Multihash{digest, digest, digest})
+				require.Equal(t, stripecmds.PieceNotAcceptedErrorName, w.refused(t, add, meta))
+
+				// Only the allocation that was not accepted is rejected.
+				rejected := w.rejects()
+				require.Len(t, rejected, 1)
+				require.True(t, rejected[add.slots[1].allocInv.Task().Link()])
+
+				record := testutil.Must(stripecmds.RecordFor(stripecmds.Copies(3), 1024, []multihash.Multihash{digest, digest, digest}))(t)
+				_, err := w.stripes.Get(ctx, w.space.DID(), testutil.Must(record.Link())(t))
+				require.ErrorIs(t, err, stripe.ErrStripeNotFound)
+			})
+		}
+	})
+
+	t.Run("tries again when a node cannot be reached", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		w.nodes[add.slots[2].provider].unavailable.Store(1)
+		digest := testutil.RandomMultihash(t)
+
+		meta := w.putAll(t, add, []multihash.Multihash{digest, digest, digest})
+		ok := w.accepted(t, add, meta)
+		_, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
+		require.NoError(t, err)
+		require.Empty(t, w.rejects())
+	})
+
+	t.Run("keeps the stripe a space already holds", func(t *testing.T) {
+		// Six nodes, so the second add has nodes the first did not use.
+		w := newStripePutWorld(t, 6)
+		digest := testutil.RandomMultihash(t)
+		digests := []multihash.Multihash{digest, digest, digest}
+
+		first := w.addStripe(t, stripecmds.Copies(3), 1024)
+		held := w.accepted(t, first, w.putAll(t, first, digests))
+
+		second := w.addStripe(t, stripecmds.Copies(3), 1024)
+		require.NotEqual(t, first.inv.Task().Link(), second.inv.Task().Link())
+		meta := w.putAll(t, second, digests)
+		again := w.accepted(t, second, meta)
+
+		// The receipt names the stripe and the locations the space holds.
+		require.Equal(t, held, again)
+		byLink := map[cid.Cid]ucan.Invocation{}
+		for _, inv := range meta.Invocations() {
+			byLink[inv.Link()] = inv
+		}
+		for _, site := range again.Site {
+			require.NoError(t, checkLocationContent(byLink[site], digest))
+		}
+
+		// None of the new pieces is accepted, and their allocations are
+		// rejected.
+		require.Equal(t, 3, w.accepts())
+		rejected := w.rejects()
+		require.Len(t, rejected, 3)
+		for _, slot := range second.slots {
+			require.True(t, rejected[slot.allocInv.Task().Link()])
+		}
+		stored, err := w.stripes.Get(ctx, w.space.DID(), held.Stripe)
+		require.NoError(t, err)
+		require.Equal(t, first.inv.Task().Link(), stored.Cause)
+		for slot, piece := range stored.Pieces {
+			require.Equal(t, first.slots[slot].provider, piece.Provider)
+		}
 	})
 }
