@@ -61,7 +61,16 @@ func (s *Store) AddPending(ctx context.Context, pending stripe.Pending) error {
 }
 
 func (s *Store) GetPending(ctx context.Context, task cid.Cid) (stripe.Pending, error) {
-	return getPending(ctx, s.pool, task, false)
+	var pending stripe.Pending
+	err := s.inSnapshot(ctx, func(tx pgx.Tx) error {
+		var err error
+		pending, err = getPending(ctx, tx, task, false)
+		return err
+	})
+	if err != nil {
+		return stripe.Pending{}, err
+	}
+	return pending, nil
 }
 
 func (s *Store) AcceptPiece(ctx context.Context, task cid.Cid, slot int, digest multihash.Multihash) (stripe.Pending, error) {
@@ -127,32 +136,42 @@ func (s *Store) Complete(ctx context.Context, task cid.Cid, link cid.Cid, record
 			return stripe.ErrIncomplete
 		}
 
-		// A concurrent completion or removal of the same stripe in the space
-		// holds this statement until it commits, so the two take turns.
-		tag, err := tx.Exec(ctx, `
-			INSERT INTO stripe (space, stripe, record, cause)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (space, stripe) DO NOTHING
-		`, pending.Space.String(), link.String(), record, task.String())
-		if err != nil {
-			return fmt.Errorf("inserting stripe: %w", err)
-		}
-		inserted = tag.RowsAffected() == 1
-		if inserted {
-			for slot, piece := range pending.Pieces {
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO stripe_piece (space, stripe, slot, provider, digest)
-					VALUES ($1, $2, $3, $4, $5)
-				`, pending.Space.String(), link.String(), slot, piece.Provider.String(), digestutil.Format(piece.Digest)); err != nil {
-					return fmt.Errorf("inserting stripe piece: %w", err)
+		for {
+			// A concurrent completion of the same stripe in the space holds
+			// this statement until it commits, so the two take turns.
+			tag, err := tx.Exec(ctx, `
+				INSERT INTO stripe (space, stripe, record, cause)
+				VALUES ($1, $2, $3, $4)
+				ON CONFLICT (space, stripe) DO NOTHING
+			`, pending.Space.String(), link.String(), record, task.String())
+			if err != nil {
+				return fmt.Errorf("inserting stripe: %w", err)
+			}
+			inserted = tag.RowsAffected() == 1
+			if inserted {
+				for slot, piece := range pending.Pieces {
+					if _, err := tx.Exec(ctx, `
+						INSERT INTO stripe_piece (space, stripe, slot, provider, digest)
+						VALUES ($1, $2, $3, $4, $5)
+					`, pending.Space.String(), link.String(), slot, piece.Provider.String(), digestutil.Format(piece.Digest)); err != nil {
+						return fmt.Errorf("inserting stripe piece: %w", err)
+					}
 				}
 			}
+			// The lock keeps a removal out until this commits, so the stripe
+			// returned is the one the space holds. A stripe that was there to
+			// conflict with and is gone by now was removed in between: the
+			// space no longer holds it, so store this one.
+			stored, err = getStripe(ctx, tx, pending.Space, link, true)
+			if errors.Is(err, stripe.ErrStripeNotFound) && !inserted {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			break
 		}
-		if err := deletePending(ctx, tx, task); err != nil {
-			return err
-		}
-		stored, err = getStripe(ctx, tx, pending.Space, link, false)
-		return err
+		return deletePending(ctx, tx, task)
 	})
 	if err != nil {
 		return stripe.Stripe{}, false, err
@@ -161,7 +180,16 @@ func (s *Store) Complete(ctx context.Context, task cid.Cid, link cid.Cid, record
 }
 
 func (s *Store) Get(ctx context.Context, space did.DID, link cid.Cid) (stripe.Stripe, error) {
-	return getStripe(ctx, s.pool, space, link, false)
+	var stored stripe.Stripe
+	err := s.inSnapshot(ctx, func(tx pgx.Tx) error {
+		var err error
+		stored, err = getStripe(ctx, tx, space, link, false)
+		return err
+	})
+	if err != nil {
+		return stripe.Stripe{}, err
+	}
+	return stored, nil
 }
 
 func (s *Store) Remove(ctx context.Context, space did.DID, link cid.Cid) (stripe.Stripe, error) {
@@ -199,6 +227,17 @@ func (s *Store) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 		return fmt.Errorf("committing transaction: %w", err)
 	}
 	return nil
+}
+
+// inSnapshot runs reads that must agree with each other, such as a stripe and
+// its pieces, against one snapshot of the database.
+func (s *Store) inSnapshot(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	return fn(tx)
 }
 
 // querier is the part of a pool and of a transaction the reads here use.

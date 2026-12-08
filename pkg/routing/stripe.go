@@ -4,6 +4,8 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -53,6 +55,11 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 	if slots < 1 || perDomain < 1 || len(cfg.placed) > slots {
 		return nil, fmt.Errorf("placing a stripe of %d slots with %d to a domain and %d placed", slots, perDomain, len(cfg.placed))
 	}
+	for i, p := range cfg.placed {
+		if slices.Contains(cfg.placed[:i], p) {
+			return nil, fmt.Errorf("placing a stripe with node %s placed twice", p)
+		}
+	}
 
 	ref, err := s.policyStore.GetSpacePolicy(ctx, space)
 	if err != nil {
@@ -76,9 +83,15 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 	}
 
 	// Whether the policy can hold the stripe at all is a question of its
-	// candidates, whichever of them are taking data now.
+	// candidates, whichever of them are taking data now. A candidate listed
+	// twice is still one node.
 	all := make([]stripeNode, 0, len(policy.Candidates))
+	listed := make(map[did.DID]struct{}, len(policy.Candidates))
 	for _, c := range policy.Candidates {
+		if _, ok := listed[c]; ok {
+			continue
+		}
+		listed[c] = struct{}{}
 		domain, ok := failureDomain(policy.Paths[c], *policy.Level)
 		if !ok {
 			log.Error("routing policy candidate has no failure domain at the policy's level", zap.Stringer("candidate", c))
@@ -140,11 +153,19 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 // failureDomain names the failure domain of a path at a level: the path down
 // to that level, since an enclosure's name is only unique within its site. It
 // reports false when the path does not reach the level.
+//
+// The name is the entries escaped and joined as a path, such as
+// "us-east/site-1/enc-0". Escaping keeps an entry that holds a "/" from
+// running into the next, so two different paths never give the same name.
 func failureDomain(path []string, level uint64) (string, bool) {
 	if uint64(len(path)) <= level {
 		return "", false
 	}
-	return strings.Join(path[:level+1], "\x00"), true
+	entries := make([]string, 0, level+1)
+	for _, entry := range path[:level+1] {
+		entries = append(entries, url.PathEscape(entry))
+	}
+	return strings.Join(entries, "/"), true
 }
 
 // stripeNode is a storage node that can take one slot of a stripe.
@@ -187,7 +208,13 @@ func placeStripe(nodes []stripeNode, held []string, slots int, perDomain int, pi
 		d.spare = append(d.spare, i)
 	}
 	for _, name := range held {
-		get(name).placed++
+		d := get(name)
+		d.placed++
+		// The slots held already break the rule, and no choice for the rest
+		// mends it.
+		if d.placed > perDomain {
+			return nil, false
+		}
 	}
 
 	slots -= len(held)
