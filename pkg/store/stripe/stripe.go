@@ -43,9 +43,12 @@ var (
 type Piece struct {
 	// Provider is the storage node allocated for the slot.
 	Provider did.DID
-	// Digest is the digest the node accepted the piece with. It is nil in a
-	// pending stripe until the piece is accepted.
+	// Digest is the digest of the piece. In a pending stripe it is the digest
+	// the slot's /http/put reported, and nil until that put is concluded.
 	Digest multihash.Multihash
+	// Failed is set in a pending stripe when the slot's /http/put was
+	// concluded with a failure or with no usable digest.
+	Failed bool
 }
 
 // Pending is a stripe being added: its pieces are allocated and not all of

@@ -49,8 +49,10 @@ type stripeWorld struct {
 	// unrouted is a provisioned space with no routing policy.
 	unrouted   ucan.Issuer
 	agentStore *agent_store.Store
-	stripes    *stripe_store.Store
+	stripes    stripe.Store
 	add        server.Route
+	router       *routing.Service
+	nodeProvider piriclient.Provider
 	// failWrite, when set, fails the write of an agent message it returns
 	// true for.
 	failWrite func(msg ucan.Container) bool
@@ -75,6 +77,12 @@ func (s flakyAgentStore) Write(ctx context.Context, msg ucan.Container, index []
 // them.
 func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 	t.Helper()
+	return newStripeWorldOn(t, stripe_store.New(), enclosures, perEnclosure)
+}
+
+// newStripeWorldOn is newStripeWorld over the given stripe store.
+func newStripeWorldOn(t *testing.T, stripes stripe.Store, enclosures, perEnclosure int) *stripeWorld {
+	t.Helper()
 	logger := zaptest.NewLogger(t)
 	uploadService := testutil.WebService
 	w := &stripeWorld{
@@ -84,7 +92,7 @@ func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 		space:         testutil.RandomIssuer(t),
 		unrouted:      testutil.RandomIssuer(t),
 		agentStore:    agent_store.New(),
-		stripes:       stripe_store.New(),
+		stripes:       stripes,
 	}
 
 	consumerStore := consumer_store.New()
@@ -124,6 +132,7 @@ func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 
 	router := routing.NewService(spStore, policies, logger)
 	nodeProvider := piriclient.NewProvider(uploadService, logger)
+	w.router, w.nodeProvider = router, nodeProvider
 	w.add = NewStripeAddHandler(uploadService, provisioningSvc, router, nodeProvider, flakyAgentStore{w.agentStore, w}, w.stripes, logger)
 	return w
 }

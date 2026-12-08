@@ -15,6 +15,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	blobregistry "github.com/fil-forge/sprue/pkg/store/blob_registry"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
 	edm "github.com/fil-forge/ucantone/errors/datamodel"
@@ -51,6 +52,7 @@ func NewHTTPPutConcludeHandler(
 	nodeProvider piriclient.Provider,
 	agentStore agent.Store,
 	blobRegistry blobregistry.Store,
+	stripePuts stripetask.PutRecorder,
 	logger *zap.Logger,
 ) ConclusionHandler {
 	log := logger.With(
@@ -65,6 +67,19 @@ func NewHTTPPutConcludeHandler(
 			}
 			log := log.With(zap.Int("puts", len(conclusions)))
 			log.Debug("handling conclude")
+
+			allocInvs, err := allocationsOf(ctx, agentStore, conclusions, log)
+			if err != nil {
+				return nil, err
+			}
+
+			// A put that filled a slot of a stripe is recorded against the
+			// stripe, whatever its outcome. Its piece is not a blob of the
+			// space: it is not accepted here and not listed in the space.
+			conclusions, err = recordStripePuts(ctx, stripePuts, allocInvs, conclusions, log)
+			if err != nil {
+				return nil, err
+			}
 
 			// A failed /http/put means the bytes never landed, so there is
 			// nothing to accept. The delivery itself is still valid — the
@@ -83,7 +98,7 @@ func NewHTTPPutConcludeHandler(
 				return nil, nil
 			}
 
-			puts, err := resolveAllocations(ctx, agentStore, delivered, log)
+			puts, err := resolveAllocations(allocInvs, delivered, log)
 			if err != nil {
 				return nil, err
 			}
@@ -116,32 +131,109 @@ func NewHTTPPutConcludeHandler(
 	}
 }
 
-// resolveAllocations turns each delivered put receipt into the allocation it
-// fulfils. The allocate invocation names the provider (its subject) and
-// carries the space, blob and cause; without it there is no acceptance to
-// make, so a failure here fails the conclusion. The allocations are fetched
-// from the agent store in one lookup, so a batch costs one round trip rather
-// than one per blob.
-//
-// An allocation that named only the hash function takes its digest from the
-// put receipt, which is the only place it is reported. A receipt that reports
-// none has nothing to accept, and is skipped like a failed put.
-func resolveAllocations(ctx context.Context, agentStore agent.Store, conclusions []Conclusion, log *zap.Logger) ([]*concludedPut, error) {
+// putDestination returns the task link of the allocation a /http/put sends
+// its bytes to.
+func putDestination(put ucan.Invocation) (cid.Cid, error) {
+	var putArgs httpcmds.PutArguments
+	if err := putArgs.UnmarshalCBOR(bytes.NewReader(put.ArgumentsBytes())); err != nil {
+		return cid.Undef, fmt.Errorf("unmarshaling HTTP PUT arguments: %w", err)
+	}
+	return putArgs.Destination.Task, nil
+}
+
+// allocationsOf fetches the allocate invocation each concluded put names, by
+// task link. They are fetched from the agent store in one lookup, so a batch
+// costs one round trip rather than one per blob. An allocation the store does
+// not hold is absent from the result.
+func allocationsOf(ctx context.Context, agentStore agent.Store, conclusions []Conclusion, log *zap.Logger) (map[cid.Cid]ucan.Invocation, error) {
 	allocTasks := make([]cid.Cid, len(conclusions))
 	for i, conclusion := range conclusions {
-		var putArgs httpcmds.PutArguments
-		if err := putArgs.UnmarshalCBOR(bytes.NewReader(conclusion.Invocation.ArgumentsBytes())); err != nil {
+		task, err := putDestination(conclusion.Invocation)
+		if err != nil {
 			log.Error("failed to unmarshal HTTP PUT arguments",
 				zap.Stringer("ran", conclusion.Receipt.Ran()), zap.Error(err))
-			return nil, fmt.Errorf("unmarshaling HTTP PUT arguments: %w", err)
+			return nil, err
 		}
-		allocTasks[i] = putArgs.Destination.Task
+		allocTasks[i] = task
 	}
-
 	allocInvs, err := agentStore.GetInvocations(ctx, allocTasks)
 	if err != nil {
 		log.Error("failed to get allocation invocations", zap.Error(err))
 		return nil, fmt.Errorf("getting allocation invocations: %w", err)
+	}
+	return allocInvs, nil
+}
+
+// recordStripePuts records the conclusions whose allocations are pieces of a
+// stripe, one task for each stripe, and returns the conclusions that are left:
+// the puts of blobs.
+//
+// A put that failed, or that reports no digest of the allocation's hash
+// function, is recorded as failed, so the stripe can be given up on.
+func recordStripePuts(ctx context.Context, recorder stripetask.PutRecorder, allocInvs map[cid.Cid]ucan.Invocation, conclusions []Conclusion, log *zap.Logger) ([]Conclusion, error) {
+	var adds []cid.Cid
+	byAdd := map[cid.Cid][]stripetask.Put{}
+	blobs := make([]Conclusion, 0, len(conclusions))
+	for _, conclusion := range conclusions {
+		// The destination was decoded once already, by allocationsOf.
+		allocTask, _ := putDestination(conclusion.Invocation)
+		allocInv, ok := allocInvs[allocTask]
+		if !ok {
+			blobs = append(blobs, conclusion)
+			continue
+		}
+		slot, ok := stripeSlotOf(allocInv)
+		if !ok {
+			blobs = append(blobs, conclusion)
+			continue
+		}
+		log := log.With(zap.Stringer("ran", conclusion.Receipt.Ran()), zap.Uint64("slot", slot))
+
+		var allocArgs blobcmds.AllocateArguments
+		if err := allocArgs.UnmarshalCBOR(bytes.NewReader(allocInv.ArgumentsBytes())); err != nil {
+			log.Error("failed to unmarshal allocate arguments", zap.Error(err))
+			return nil, fmt.Errorf("unmarshaling allocate arguments: %w", err)
+		}
+		put := stripetask.Put{Slot: slot}
+		if conclusion.Receipt.Out().IsErr() {
+			log.Warn("put of a stripe piece failed")
+		} else if digest, err := putDigest(conclusion.Receipt, allocArgs.Blob.DigestCode()); err != nil {
+			log.Warn("put of a stripe piece reports no usable digest", zap.Error(err))
+		} else {
+			put.Digest = digest
+		}
+		if _, seen := byAdd[allocArgs.Cause]; !seen {
+			adds = append(adds, allocArgs.Cause)
+		}
+		byAdd[allocArgs.Cause] = append(byAdd[allocArgs.Cause], put)
+	}
+
+	for _, add := range adds {
+		if err := recorder.RecordPuts(ctx, add, byAdd[add]); err != nil {
+			log.Error("failed to record stripe puts", zap.Stringer("cause", add), zap.Error(err))
+			return nil, fmt.Errorf("recording stripe puts: %w", err)
+		}
+	}
+	return blobs, nil
+}
+
+// resolveAllocations turns each delivered put receipt into the allocation it
+// fulfils, from the allocate invocations that allocationsOf fetched. The
+// allocate invocation names the provider (its subject) and carries the space,
+// blob and cause; without it there is no acceptance to make, so a failure
+// here fails the conclusion.
+//
+// An allocation that named only the hash function takes its digest from the
+// put receipt, which is the only place it is reported. A receipt that reports
+// none has nothing to accept, and is skipped like a failed put.
+func resolveAllocations(allocInvs map[cid.Cid]ucan.Invocation, conclusions []Conclusion, log *zap.Logger) ([]*concludedPut, error) {
+	allocTasks := make([]cid.Cid, len(conclusions))
+	for i, conclusion := range conclusions {
+		task, err := putDestination(conclusion.Invocation)
+		if err != nil {
+			return nil, err
+		}
+		allocTasks[i] = task
 	}
 
 	puts := make([]*concludedPut, 0, len(conclusions))

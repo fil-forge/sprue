@@ -272,7 +272,7 @@ func getPending(ctx context.Context, q querier, task cid.Cid, lock bool) (stripe
 		return stripe.Pending{}, fmt.Errorf("decoding scheme: %w", err)
 	}
 	pending.Pieces, err = queryPieces(ctx, q, `
-		SELECT provider, digest FROM stripe_pending_piece WHERE task = $1 ORDER BY slot ASC
+		SELECT provider, digest, failed FROM stripe_pending_piece WHERE task = $1 ORDER BY slot ASC
 	`, task.String())
 	if err != nil {
 		return stripe.Pending{}, err
@@ -306,7 +306,7 @@ func getStripe(ctx context.Context, q querier, space did.DID, link cid.Cid, lock
 		return stripe.Stripe{}, fmt.Errorf("parsing cause CID: %w", err)
 	}
 	stored.Pieces, err = queryPieces(ctx, q, `
-		SELECT provider, digest FROM stripe_piece WHERE space = $1 AND stripe = $2 ORDER BY slot ASC
+		SELECT provider, digest, FALSE FROM stripe_piece WHERE space = $1 AND stripe = $2 ORDER BY slot ASC
 	`, space.String(), link.String())
 	if err != nil {
 		return stripe.Stripe{}, err
@@ -326,15 +326,16 @@ func queryPieces(ctx context.Context, q querier, query string, args ...any) ([]s
 		var (
 			providerStr string
 			digestStr   *string
+			failed      bool
 		)
-		if err := rows.Scan(&providerStr, &digestStr); err != nil {
+		if err := rows.Scan(&providerStr, &digestStr, &failed); err != nil {
 			return nil, fmt.Errorf("scanning stripe piece: %w", err)
 		}
 		provider, err := did.Parse(providerStr)
 		if err != nil {
 			return nil, fmt.Errorf("parsing provider DID: %w", err)
 		}
-		piece := stripe.Piece{Provider: provider}
+		piece := stripe.Piece{Provider: provider, Failed: failed}
 		if digestStr != nil {
 			if piece.Digest, err = digestutil.Parse(*digestStr); err != nil {
 				return nil, fmt.Errorf("parsing digest: %w", err)

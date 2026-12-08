@@ -23,6 +23,7 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
 	edm "github.com/fil-forge/ucantone/errors/datamodel"
+	"github.com/fil-forge/ucantone/ipld/datamodel"
 	"github.com/fil-forge/ucantone/server"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
@@ -246,6 +247,33 @@ func stripePieces(args *stripecmds.AddArguments) ([]blobcmds.BlobSpec, int, erro
 	return pieces, perDomain, nil
 }
 
+// stripeSlotMetadataKey is the key in the metadata of a /blob/allocate
+// invocation that marks the allocation as a piece of a stripe. Its value is
+// the piece's slot.
+const stripeSlotMetadataKey = "stripe"
+
+// stripeSlotOf returns the slot an allocation was made for, and false for an
+// allocation that is not a piece of a stripe.
+func stripeSlotOf(allocInv ucan.Invocation) (uint64, bool) {
+	raw := allocInv.MetadataBytes()
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var meta datamodel.Map
+	if err := meta.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
+		return 0, false
+	}
+	switch slot := meta[stripeSlotMetadataKey].(type) {
+	case int64:
+		if slot >= 0 {
+			return uint64(slot), true
+		}
+	case uint64:
+		return slot, true
+	}
+	return 0, false
+}
+
 // stripeSlot is the allocation of one slot's piece on its storage node.
 type stripeSlot struct {
 	provider routing.StorageProviderInfo
@@ -314,7 +342,7 @@ func allocateStripe(
 		var wg sync.WaitGroup
 		for j, i := range missing {
 			wg.Go(func() {
-				slots[i], errs[j] = allocateStripeSlot(ctx, nodeProvider, agentStore, nodes[j], space, pieces[i], cause, log)
+				slots[i], errs[j] = allocateStripeSlot(ctx, nodeProvider, agentStore, nodes[j], space, i, pieces[i], cause, log)
 			})
 		}
 		wg.Wait()
@@ -348,6 +376,7 @@ func allocateStripeSlot(
 	agentStore agent.Store,
 	node routing.StorageProviderInfo,
 	space did.DID,
+	slot int,
 	piece blobcmds.BlobSpec,
 	cause cid.Cid,
 	log *zap.Logger,
@@ -366,7 +395,10 @@ func allocateStripeSlot(
 		Space: space,
 		Blob:  piece,
 		Cause: cause,
-	}, proofStore)
+	}, proofStore,
+		// The mark tells the conclusion of the slot's /http/put that the
+		// allocation is a stripe's piece and not a blob of the space.
+		invocation.WithMetadata(datamodel.Map{stripeSlotMetadataKey: int64(slot)}))
 	if err != nil {
 		return nil, err
 	}
@@ -374,13 +406,13 @@ func allocateStripeSlot(
 	if ok.Address == nil {
 		return nil, fmt.Errorf("allocation has no address to send the piece to")
 	}
-	slot := stripeSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}
+	made := stripeSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}
 	if err := writeAgentMessage(ctx, agentStore, []ucan.Invocation{inv}, []ucan.Receipt{rcpt}); err != nil {
 		// The node made the allocation, and nothing else will know of it.
-		rejectStripeSlots(ctx, nodeProvider, agentStore, []stripeSlot{slot}, log)
+		rejectStripeSlots(ctx, nodeProvider, agentStore, []stripeSlot{made}, log)
 		return nil, fmt.Errorf("writing agent message: %w", err)
 	}
-	return &slot, nil
+	return &made, nil
 }
 
 // rejectStripeSlots asks each slot's storage node to drop its allocation, for
