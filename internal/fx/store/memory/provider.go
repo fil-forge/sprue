@@ -25,13 +25,13 @@ import (
 	memstorageprovider "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
 	"github.com/fil-forge/sprue/pkg/store/stripe"
 	memstripe "github.com/fil-forge/sprue/pkg/store/stripe/memory"
-	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/sprue/pkg/store/subscription"
 	memsubscription "github.com/fil-forge/sprue/pkg/store/subscription/memory"
 	"github.com/fil-forge/sprue/pkg/store/upload"
 	memupload "github.com/fil-forge/sprue/pkg/store/upload/memory"
 	uploaddiff "github.com/fil-forge/sprue/pkg/store/upload_diff"
 	memuploaddiff "github.com/fil-forge/sprue/pkg/store/upload_diff/memory"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"go.uber.org/fx"
 )
 

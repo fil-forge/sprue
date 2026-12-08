@@ -47,10 +47,10 @@ type stripeWorld struct {
 	enclosure     map[did.DID]string
 	space         ucan.Issuer
 	// unrouted is a provisioned space with no routing policy.
-	unrouted   ucan.Issuer
-	agentStore *agent_store.Store
-	stripes    stripe.Store
-	add        server.Route
+	unrouted     ucan.Issuer
+	agentStore   *agent_store.Store
+	stripes      stripe.Store
+	add          server.Route
 	router       *routing.Service
 	nodeProvider piriclient.Provider
 	// failWrite, when set, fails the write of an agent message it returns
