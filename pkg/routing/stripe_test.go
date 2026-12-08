@@ -185,6 +185,12 @@ func TestSelectStripeProviders(t *testing.T) {
 		}
 	})
 
+	t.Run("fails when a node is placed twice", func(t *testing.T) {
+		f := newStripeFixture(t, 3, 2, 100)
+		_, err := f.svc.SelectStripeProviders(ctx, f.space, 3, 3, routing.WithPlaced(f.nodes[0], f.nodes[0]))
+		require.ErrorContains(t, err, "placed twice")
+	})
+
 	t.Run("fails as unavailable when no node is left for a lost slot", func(t *testing.T) {
 		f := newStripeFixture(t, 3, 1, 100)
 		first, err := f.svc.SelectStripeProviders(ctx, f.space, 3, 1)

@@ -108,6 +108,11 @@ func TestPlaceStripe(t *testing.T) {
 			held: []string{"d0", "d1"},
 		},
 		{
+			name:  "held copies that share an enclosure cannot be mended",
+			nodes: nodesIn(0, 3, 3), slots: 3, perDomain: 1,
+			held: []string{"d0", "d0"},
+		},
+		{
 			name:  "no nodes hold nothing",
 			slots: 1, perDomain: 1,
 		},

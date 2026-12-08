@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -53,6 +54,11 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 	log := s.logger.With(zap.Stringer("space", space), zap.Int("slots", slots), zap.Int("perDomain", perDomain))
 	if slots < 1 || perDomain < 1 || len(cfg.placed) > slots {
 		return nil, fmt.Errorf("placing a stripe of %d slots with %d to a domain and %d placed", slots, perDomain, len(cfg.placed))
+	}
+	for i, p := range cfg.placed {
+		if slices.Contains(cfg.placed[:i], p) {
+			return nil, fmt.Errorf("placing a stripe with node %s placed twice", p)
+		}
 	}
 
 	ref, err := s.policyStore.GetSpacePolicy(ctx, space)
@@ -202,7 +208,13 @@ func placeStripe(nodes []stripeNode, held []string, slots int, perDomain int, pi
 		d.spare = append(d.spare, i)
 	}
 	for _, name := range held {
-		get(name).placed++
+		d := get(name)
+		d.placed++
+		// The slots held already break the rule, and no choice for the rest
+		// mends it.
+		if d.placed > perDomain {
+			return nil, false
+		}
 	}
 
 	slots -= len(held)
