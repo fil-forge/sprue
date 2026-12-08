@@ -10,6 +10,15 @@
 -- outcome is the stripe's /stripe/accept receipt with the invocations it
 -- names, as an encoded container. It is set once the outcome is decided, and
 -- the row is deleted once it is published.
+--
+-- accepting is set before any storage node is asked to accept a piece of the
+-- stripe. From then until the stripe's outcome is decided its pieces count as
+-- relied on, so a release of the same claim leaves it, and a stripe that then
+-- fails releases what its nodes accepted.
+--
+-- cause is the /stripe/add invocation the stripe was allocated for and the
+-- delegations that prove it, as an encoded container. A node that is asked to
+-- release a piece of a stripe that failed is shown it.
 CREATE TABLE stripe_pending (
     task        TEXT        PRIMARY KEY,
     space       TEXT        NOT NULL,
@@ -18,6 +27,8 @@ CREATE TABLE stripe_pending (
     size        BIGINT      NOT NULL,
     deadline    TIMESTAMPTZ NOT NULL,
     outcome     BYTEA,
+    accepting   BOOLEAN     NOT NULL DEFAULT FALSE,
+    cause       BYTEA       NOT NULL,
     inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
