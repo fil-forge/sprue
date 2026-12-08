@@ -15,11 +15,16 @@ CREATE TABLE stripe_pending (
 
 -- The storage node allocated for each slot of a pending stripe. digest is
 -- NULL until the node accepts the slot's piece.
+--
+-- failed marks a slot whose /http/put was concluded with a failure, or with no
+-- digest of the stripe's hash function. A slot has a digest or is failed,
+-- never both.
 CREATE TABLE stripe_pending_piece (
     task     TEXT    NOT NULL REFERENCES stripe_pending (task) ON DELETE CASCADE,
     slot     INTEGER NOT NULL,
     provider TEXT    NOT NULL,
     digest   TEXT,
+    failed   BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (task, slot)
 );
 
