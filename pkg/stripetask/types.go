@@ -59,3 +59,23 @@ type HoldArgs struct {
 	Space  string `cborgen:"space"`
 	Stripe string `cborgen:"stripe"`
 }
+
+// AllocateArgs are the arguments of the [ActionAllocate] task.
+type AllocateArgs struct {
+	Space string `cborgen:"space"`
+	// Arguments are the encoded arguments of the /stripe/add.
+	Arguments []byte `cborgen:"arguments"`
+}
+
+// AllocateResult is the result of the [ActionAllocate] task.
+type AllocateResult struct {
+	// Accept is the link of the /stripe/accept task that completes the
+	// stripe. It is empty when the stripe could not be allocated.
+	Accept string `cborgen:"accept,omitempty"`
+	// Message is the encoded container of the tasks issued for the stripe
+	// and the receipts of its allocations. It is empty for a stripe that an
+	// earlier run allocated.
+	Message []byte `cborgen:"message,omitempty"`
+	// Failure names why the stripe could not be allocated.
+	Failure string `cborgen:"failure,omitempty"`
+}

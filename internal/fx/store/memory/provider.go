@@ -52,7 +52,7 @@ var Module = fx.Module("memory-store",
 		NewStorageProviderStore,
 		NewStripeStore,
 		NewStripePutRecorder,
-		NewStripeExpirer,
+		NewStripeAllocator,
 		NewStripeRemover,
 		NewSubscriptionStore,
 		NewUploadStore,
@@ -97,9 +97,9 @@ func NewStripePutRecorder() stripetask.PutRecorder {
 	return stripetask.Unavailable{}
 }
 
-// NewStripeExpirer stands in for the stripe tasks too: it fails every
+// NewStripeAllocator stands in for the stripe tasks too: it fails every
 // /stripe/add, since a stripe cannot be stored without them.
-func NewStripeExpirer() stripetask.Expirer {
+func NewStripeAllocator() stripetask.Allocator {
 	return stripetask.Unavailable{}
 }
 

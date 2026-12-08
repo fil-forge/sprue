@@ -3,7 +3,6 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"fmt"
 
 	accesscmds "github.com/fil-forge/libforge/commands/access"
@@ -12,6 +11,7 @@ import (
 	"github.com/fil-forge/libforge/digestutil"
 	"github.com/fil-forge/libforge/identity"
 	ucanlib "github.com/fil-forge/libforge/ucan"
+	"github.com/fil-forge/sprue/pkg/httpput"
 	"github.com/fil-forge/sprue/pkg/piriclient"
 	"github.com/fil-forge/sprue/pkg/provisioning"
 	"github.com/fil-forge/sprue/pkg/routing"
@@ -21,9 +21,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
 	edm "github.com/fil-forge/ucantone/errors/datamodel"
-	"github.com/fil-forge/ucantone/ipld/datamodel"
-	"github.com/fil-forge/ucantone/multikey"
-	ed25519signer "github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/server"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
@@ -31,7 +28,6 @@ import (
 	"github.com/fil-forge/ucantone/ucan/promise"
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 )
 
@@ -254,45 +250,9 @@ func genPut(blob blobcmds.BlobSpec, cause cid.Cid, allocInv ucan.Invocation, all
 	log := logger
 	log.Debug("generating put invocation")
 
-	// Derive the principal that will provide the blob from the blob digest.
-	// we do this so that any actor with a blob could issue a receipt for the
-	// `/http/put` invocation. A blob named without its digest derives it from
-	// the `/blob/add` task instead, which only the adding client knows.
-	keySource := cause.Hash()
-	if digest, ok := blob.Digest(); ok {
-		keySource = digest
-	}
-	blobProvider, err := deriveDID(keySource)
+	putInv, blobProvider, err := httpput.Invoke(blob, cause, allocInv.Task().Link())
 	if err != nil {
 		return nil, nil, err
-	}
-
-	putInv, err := httpcmds.Put.Invoke(
-		blobProvider,
-		blobProvider.DID(),
-		&httpcmds.PutArguments{
-			Body:        blob,
-			Destination: promise.AwaitOK{Task: allocInv.Task().Link()},
-		},
-		invocation.WithAudience(blobProvider.DID()),
-		// We encode the keys for the blob provider principal that can be used
-		// by the client to use in order to sign a receipt. Client could
-		// actually derive the same principal from the blob digest like we did
-		// above, however by embedding the keys we make API more flexible and
-		// could in the future generate one-off principals instead.
-		invocation.WithMetadata(
-			datamodel.Map{
-				"keys": datamodel.Map{
-					"id": blobProvider.DID().String(),
-					"keys": datamodel.Map{
-						blobProvider.DID().String(): blobProvider.Bytes(),
-					},
-				},
-			},
-		),
-	)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invoking %q: %w", httpcmds.Put, err)
 	}
 
 	var putRcpt ucan.Receipt
@@ -312,20 +272,6 @@ func genPut(blob blobcmds.BlobSpec, cause cid.Cid, allocInv ucan.Invocation, all
 	}
 
 	return putInv, putRcpt, nil
-}
-
-// Derives did:key principal from (blob) multihash that can be used to
-// sign ucan invocations/receipts for the the subject (blob) multihash.
-func deriveDID(digest multihash.Multihash) (multikey.Issuer, error) {
-	if len(digest) < ed25519.SeedSize {
-		return nil, fmt.Errorf("expected []byte with length %d, got %d", ed25519.SeedSize, len(digest))
-	}
-	seed := digest[len(digest)-ed25519.SeedSize:]
-	key, err := ed25519signer.FromRaw(seed)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create ed25519 signer: %w", err)
-	}
-	return multikey.KeyIssuer(key), nil
 }
 
 // acceptExtras carries the additional invocations / receipts produced by

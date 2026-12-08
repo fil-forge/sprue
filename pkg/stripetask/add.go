@@ -1,0 +1,272 @@
+//go:build !codegen
+
+package stripetask
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	blobcmds "github.com/fil-forge/libforge/commands/blob"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
+	"github.com/fil-forge/libforge/taskrunner"
+	"github.com/fil-forge/sprue/pkg/httpput"
+	"github.com/fil-forge/sprue/pkg/routing"
+	"github.com/fil-forge/sprue/pkg/taskqueue"
+	"github.com/fil-forge/ucantone/did"
+	"github.com/fil-forge/ucantone/ucan"
+	"github.com/fil-forge/ucantone/ucan/container"
+	"github.com/fil-forge/ucantone/ucan/invocation"
+	"github.com/fil-forge/ucantone/ucan/promise"
+	"github.com/ipfs/go-cid"
+	"github.com/jackc/pgx/v5"
+	"go.uber.org/zap"
+)
+
+const (
+	// AcceptGrace is how long past the expiry of its last allocation a
+	// pending stripe is kept, for accepts in flight.
+	AcceptGrace = 5 * time.Minute
+	// allocateWait is how long a /stripe/add waits for its turn. An add
+	// whose caller has gone is not run later, when nobody would send its
+	// pieces.
+	allocateWait = time.Minute
+)
+
+// allocateFailures are the reasons a stripe cannot be allocated that a
+// /stripe/add answers by name.
+var allocateFailures = []struct {
+	name string
+	err  error
+}{
+	{routing.NoRoutingPolicyErrorName, routing.ErrNoRoutingPolicy},
+	{routing.InsufficientFailureDomainsErrorName, routing.ErrInsufficientFailureDomains},
+	{routing.CandidateUnavailableErrorName, routing.ErrCandidateUnavailable},
+	{blobcmds.UnsupportedDigestCodeErrorName, blobcmds.ErrUnsupportedDigestCode},
+}
+
+// Allocation is what a /stripe/add is answered with.
+type Allocation struct {
+	// Accept is the /stripe/accept task that completes the stripe.
+	Accept cid.Cid
+	// Message carries the tasks issued for the stripe and the receipts of
+	// its allocations. It is nil when an earlier delivery of the same
+	// /stripe/add allocated the stripe: the tasks are then in the agent
+	// store.
+	Message ucan.Container
+}
+
+// Allocator allocates the pieces of a stripe.
+type Allocator interface {
+	// Allocate allocates each piece of the stripe that the /stripe/add task
+	// add asks for on a storage node chosen by the placement rule, and
+	// stores the stripe as pending with its deadline. A /stripe/add
+	// delivered more than once is allocated once.
+	//
+	// A stripe that cannot be placed fails with the error that says why:
+	// [routing.ErrNoRoutingPolicy], [routing.ErrInsufficientFailureDomains],
+	// [routing.ErrCandidateUnavailable] or [blobcmds.ErrUnsupportedDigestCode].
+	Allocate(ctx context.Context, add cid.Cid, space did.DID, args *stripecmds.AddArguments) (Allocation, error)
+}
+
+func (t *Tasks) Allocate(ctx context.Context, add cid.Cid, space did.DID, args *stripecmds.AddArguments) (Allocation, error) {
+	var arguments bytes.Buffer
+	if err := args.MarshalCBOR(&arguments); err != nil {
+		return Allocation{}, fmt.Errorf("encoding stripe add arguments: %w", err)
+	}
+	var taskArgs bytes.Buffer
+	if err := (&AllocateArgs{Space: space.String(), Arguments: arguments.Bytes()}).MarshalCBOR(&taskArgs); err != nil {
+		return Allocation{}, fmt.Errorf("encoding allocate arguments: %w", err)
+	}
+	expires := time.Now().Add(allocateWait)
+	out, err := t.runner.Run(ctx, taskrunner.Spec{
+		Queue:   taskqueue.Stripe,
+		Subject: taskqueue.StripeSubject(add),
+		Action:  ActionAllocate,
+		Args:    taskArgs.Bytes(),
+		Expires: &expires,
+	})
+	if err != nil {
+		return Allocation{}, fmt.Errorf("allocating stripe: %w", err)
+	}
+	var result AllocateResult
+	if err := result.UnmarshalCBOR(bytes.NewReader(out)); err != nil {
+		return Allocation{}, fmt.Errorf("decoding allocate result: %w", err)
+	}
+	if result.Failure != "" {
+		for _, failure := range allocateFailures {
+			if failure.name == result.Failure {
+				return Allocation{}, failure.err
+			}
+		}
+		return Allocation{}, fmt.Errorf("allocating stripe: %s", result.Failure)
+	}
+	alloc := Allocation{}
+	if alloc.Accept, err = cid.Decode(result.Accept); err != nil {
+		return Allocation{}, fmt.Errorf("parsing stripe accept link: %w", err)
+	}
+	if len(result.Message) > 0 {
+		if alloc.Message, err = container.Decode(result.Message); err != nil {
+			return Allocation{}, fmt.Errorf("decoding allocate message: %w", err)
+		}
+	}
+	return alloc, nil
+}
+
+// allocate is the [ActionAllocate] handler. Its subject is the /stripe/add
+// task link, so two deliveries of one /stripe/add take turns and the second
+// finds the stripe the first allocated.
+//
+// The pending stripe and its deadline commit together when the task ends.
+// The storage nodes are asked for their allocations before that, so a task
+// that fails to commit leaves allocations no stripe names, which expire on
+// their nodes.
+func (t *Tasks) allocate(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+	add, err := cid.Decode(task.Subject)
+	if err != nil {
+		return nil, fmt.Errorf("parsing subject: %w", err)
+	}
+	var args AllocateArgs
+	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
+		return nil, fmt.Errorf("decoding allocate arguments: %w", err)
+	}
+	space, err := did.Parse(args.Space)
+	if err != nil {
+		return nil, fmt.Errorf("parsing space: %w", err)
+	}
+	var addArgs stripecmds.AddArguments
+	if err := addArgs.UnmarshalCBOR(bytes.NewReader(args.Arguments)); err != nil {
+		return nil, fmt.Errorf("decoding stripe add arguments: %w", err)
+	}
+	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", space))
+
+	// An earlier delivery of the same /stripe/add allocated the stripe.
+	var accept string
+	err = ex.DB().QueryRow(ctx, `SELECT accept FROM stripe_pending WHERE task = $1`, task.Subject).Scan(&accept)
+	if err == nil {
+		log.Debug("stripe is already allocated")
+		return encodeAllocateResult(&AllocateResult{Accept: accept})
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("reading pending stripe: %w", err)
+	}
+
+	pieces, perDomain, err := Pieces(&addArgs)
+	if err != nil {
+		return nil, fmt.Errorf("laying out stripe: %w", err)
+	}
+	slots, err := allocateSlots(ctx, t.router, t.nodes, t.agent, space, pieces, perDomain, add, log)
+	if err != nil {
+		for _, failure := range allocateFailures {
+			if errors.Is(err, failure.err) {
+				return encodeAllocateResult(&AllocateResult{Failure: failure.name})
+			}
+		}
+		return nil, fmt.Errorf("allocating stripe: %w", err)
+	}
+	// From here a failure leaves the allocations without a stripe.
+	result, err := t.storePending(ctx, ex, task.Subject, add, space, &addArgs, pieces, slots)
+	if err != nil {
+		rejectSlots(ctx, t.nodes, t.agent, slots, log)
+		return nil, err
+	}
+	return encodeAllocateResult(result)
+}
+
+// storePending issues the put of each slot and the /stripe/accept that
+// completes the stripe, and writes the pending stripe and its deadline with
+// the task.
+func (t *Tasks) storePending(
+	ctx context.Context,
+	ex *taskrunner.Exec,
+	subject string,
+	add cid.Cid,
+	space did.DID,
+	args *stripecmds.AddArguments,
+	pieces []blobcmds.BlobSpec,
+	slots []allocatedSlot,
+) (*AllocateResult, error) {
+	var expires int64
+	var issued, invs []ucan.Invocation
+	var rcpts []ucan.Receipt
+	puts := make([]promise.AwaitOK, 0, len(slots))
+	for i, slot := range slots {
+		putInv, _, err := httpput.Invoke(pieces[i], add, slot.inv.Task().Link())
+		if err != nil {
+			return nil, fmt.Errorf("issuing the put of slot %d: %w", i, err)
+		}
+		issued = append(issued, putInv)
+		invs = append(invs, slot.inv, putInv)
+		rcpts = append(rcpts, slot.rcpt)
+		puts = append(puts, promise.AwaitOK{Task: putInv.Task().Link()})
+		expires = max(expires, slot.ok.Address.Expires)
+	}
+	// The upload service runs this task itself, once every put is concluded.
+	// The puts make it unique to this add, so it needs no nonce.
+	accInv, err := stripecmds.Accept.Invoke(t.id, t.id.DID(),
+		&stripecmds.AcceptArguments{Space: space, Put: puts},
+		invocation.WithAudience(t.id.DID()), invocation.WithNoNonce())
+	if err != nil {
+		return nil, fmt.Errorf("issuing stripe accept: %w", err)
+	}
+	issued = append(issued, accInv)
+	invs = append(invs, accInv)
+	// A later delivery of the /stripe/add is answered from the agent store,
+	// whether or not the first answer was recorded there.
+	if err := writeMessage(ctx, t.agent, issued, nil); err != nil {
+		return nil, fmt.Errorf("recording the stripe's tasks: %w", err)
+	}
+
+	// The stripe is given up on once no allocation can still take its piece.
+	deadline := time.Unix(expires, 0).Add(AcceptGrace)
+	var scheme bytes.Buffer
+	if err := args.Scheme.MarshalCBOR(&scheme); err != nil {
+		return nil, fmt.Errorf("encoding scheme: %w", err)
+	}
+	if err := ex.Write(ctx, `
+		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline); err != nil {
+		return nil, fmt.Errorf("storing pending stripe: %w", err)
+	}
+	for i, slot := range slots {
+		if err := ex.Write(ctx, `
+			INSERT INTO stripe_pending_piece (task, slot, provider, allocation)
+			VALUES ($1, $2, $3, $4)
+		`, subject, i, slot.provider.ID.String(), slot.inv.Task().Link().String()); err != nil {
+			return nil, fmt.Errorf("storing pending stripe piece: %w", err)
+		}
+	}
+	var settleArgs bytes.Buffer
+	if err := (&SettleArgs{Expire: true}).MarshalCBOR(&settleArgs); err != nil {
+		return nil, fmt.Errorf("encoding settle arguments: %w", err)
+	}
+	if _, err := ex.Submit(ctx, taskrunner.Spec{
+		Queue:     taskqueue.Stripe,
+		Subject:   subject,
+		Action:    ActionSettle,
+		Args:      settleArgs.Bytes(),
+		NotBefore: &deadline,
+	}); err != nil {
+		return nil, fmt.Errorf("submitting the stripe's deadline: %w", err)
+	}
+
+	message, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(invs...),
+		container.WithReceipts(rcpts...),
+	))
+	if err != nil {
+		return nil, fmt.Errorf("encoding the stripe's tasks: %w", err)
+	}
+	return &AllocateResult{Accept: accInv.Task().Link().String(), Message: message}, nil
+}
+
+func encodeAllocateResult(result *AllocateResult) ([]byte, error) {
+	var out bytes.Buffer
+	if err := result.MarshalCBOR(&out); err != nil {
+		return nil, fmt.Errorf("encoding allocate result: %w", err)
+	}
+	return out.Bytes(), nil
+}
