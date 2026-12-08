@@ -4,12 +4,17 @@
 -- pieces until every piece is accepted or the deadline passes. task is the
 -- /stripe/add task link, and scheme is the DAG-CBOR scheme from its
 -- arguments.
+--
+-- outcome is the stripe's /stripe/accept receipt with the invocations it
+-- names, as an encoded container. It is set once the outcome is decided, and
+-- the row is deleted once it is published.
 CREATE TABLE stripe_pending (
     task        TEXT        PRIMARY KEY,
     space       TEXT        NOT NULL,
     scheme      BYTEA       NOT NULL,
     size        BIGINT      NOT NULL,
     deadline    TIMESTAMPTZ NOT NULL,
+    outcome     BYTEA,
     inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -19,12 +24,16 @@ CREATE TABLE stripe_pending (
 -- failed marks a slot whose /http/put was concluded with a failure, or with no
 -- digest of the stripe's hash function. A slot has a digest or is failed,
 -- never both.
+--
+-- put is the receipt of the slot's /http/put that reported digest, which the
+-- storage node is shown when it is asked to accept the piece.
 CREATE TABLE stripe_pending_piece (
     task     TEXT    NOT NULL REFERENCES stripe_pending (task) ON DELETE CASCADE,
     slot     INTEGER NOT NULL,
     provider TEXT    NOT NULL,
     digest   TEXT,
     failed   BOOLEAN NOT NULL DEFAULT FALSE,
+    put      BYTEA,
     PRIMARY KEY (task, slot)
 );
 
