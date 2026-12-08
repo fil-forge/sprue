@@ -50,12 +50,13 @@ func newPending(t *testing.T, slots int) stripe.Pending {
 	pending := stripe.Pending{
 		Task:     testutil.RandomCID(t),
 		Space:    testutil.RandomDID(t),
+		Accept:   testutil.RandomCID(t),
 		Scheme:   stripecmds.ReedSolomon(uint64(slots-1), 1, 1024),
 		Size:     4096,
 		Deadline: time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond),
 	}
 	for range slots {
-		pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: testutil.RandomDID(t)})
+		pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: testutil.RandomDID(t), Allocation: testutil.RandomCID(t)})
 	}
 	return pending
 }

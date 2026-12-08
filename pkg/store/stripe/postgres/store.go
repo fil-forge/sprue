@@ -39,9 +39,9 @@ func (s *Store) AddPending(ctx context.Context, pending stripe.Pending) error {
 	}
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO stripe_pending (task, space, scheme, size, deadline)
-			VALUES ($1, $2, $3, $4, $5)
-		`, pending.Task.String(), pending.Space.String(), scheme.Bytes(), int64(pending.Size), pending.Deadline); err != nil {
+			INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, pending.Task.String(), pending.Space.String(), pending.Accept.String(), scheme.Bytes(), int64(pending.Size), pending.Deadline); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
 				return stripe.ErrPendingExists
@@ -50,9 +50,9 @@ func (s *Store) AddPending(ctx context.Context, pending stripe.Pending) error {
 		}
 		for slot, piece := range pending.Pieces {
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO stripe_pending_piece (task, slot, provider, digest)
-				VALUES ($1, $2, $3, $4)
-			`, pending.Task.String(), slot, piece.Provider.String(), formatDigest(piece.Digest)); err != nil {
+				INSERT INTO stripe_pending_piece (task, slot, provider, allocation, digest)
+				VALUES ($1, $2, $3, $4, $5)
+			`, pending.Task.String(), slot, piece.Provider.String(), piece.Allocation.String(), formatDigest(piece.Digest)); err != nil {
 				return fmt.Errorf("inserting pending stripe piece: %w", err)
 			}
 		}
@@ -247,17 +247,18 @@ type querier interface {
 }
 
 func getPending(ctx context.Context, q querier, task cid.Cid, lock bool) (stripe.Pending, error) {
-	query := `SELECT space, scheme, size, deadline FROM stripe_pending WHERE task = $1`
+	query := `SELECT space, accept, scheme, size, deadline FROM stripe_pending WHERE task = $1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var (
 		spaceStr string
+		accept   string
 		scheme   []byte
 		size     int64
 		deadline time.Time
 	)
-	err := q.QueryRow(ctx, query, task.String()).Scan(&spaceStr, &scheme, &size, &deadline)
+	err := q.QueryRow(ctx, query, task.String()).Scan(&spaceStr, &accept, &scheme, &size, &deadline)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return stripe.Pending{}, stripe.ErrPendingNotFound
 	}
@@ -268,11 +269,14 @@ func getPending(ctx context.Context, q querier, task cid.Cid, lock bool) (stripe
 	if pending.Space, err = did.Parse(spaceStr); err != nil {
 		return stripe.Pending{}, fmt.Errorf("parsing space DID: %w", err)
 	}
+	if pending.Accept, err = cid.Decode(accept); err != nil {
+		return stripe.Pending{}, fmt.Errorf("parsing accept task: %w", err)
+	}
 	if err := pending.Scheme.UnmarshalCBOR(bytes.NewReader(scheme)); err != nil {
 		return stripe.Pending{}, fmt.Errorf("decoding scheme: %w", err)
 	}
 	pending.Pieces, err = queryPieces(ctx, q, `
-		SELECT provider, digest, failed FROM stripe_pending_piece WHERE task = $1 ORDER BY slot ASC
+		SELECT provider, allocation, digest, failed FROM stripe_pending_piece WHERE task = $1 ORDER BY slot ASC
 	`, task.String())
 	if err != nil {
 		return stripe.Pending{}, err
@@ -306,7 +310,7 @@ func getStripe(ctx context.Context, q querier, space did.DID, link cid.Cid, lock
 		return stripe.Stripe{}, fmt.Errorf("parsing cause CID: %w", err)
 	}
 	stored.Pieces, err = queryPieces(ctx, q, `
-		SELECT provider, digest, FALSE FROM stripe_piece WHERE space = $1 AND stripe = $2 ORDER BY slot ASC
+		SELECT provider, NULL, digest, FALSE FROM stripe_piece WHERE space = $1 AND stripe = $2 ORDER BY slot ASC
 	`, space.String(), link.String())
 	if err != nil {
 		return stripe.Stripe{}, err
@@ -325,10 +329,11 @@ func queryPieces(ctx context.Context, q querier, query string, args ...any) ([]s
 	for rows.Next() {
 		var (
 			providerStr string
+			allocation  *string
 			digestStr   *string
 			failed      bool
 		)
-		if err := rows.Scan(&providerStr, &digestStr, &failed); err != nil {
+		if err := rows.Scan(&providerStr, &allocation, &digestStr, &failed); err != nil {
 			return nil, fmt.Errorf("scanning stripe piece: %w", err)
 		}
 		provider, err := did.Parse(providerStr)
@@ -336,6 +341,11 @@ func queryPieces(ctx context.Context, q querier, query string, args ...any) ([]s
 			return nil, fmt.Errorf("parsing provider DID: %w", err)
 		}
 		piece := stripe.Piece{Provider: provider, Failed: failed}
+		if allocation != nil {
+			if piece.Allocation, err = cid.Decode(*allocation); err != nil {
+				return nil, fmt.Errorf("parsing allocation task: %w", err)
+			}
+		}
 		if digestStr != nil {
 			if piece.Digest, err = digestutil.Parse(*digestStr); err != nil {
 				return nil, fmt.Errorf("parsing digest: %w", err)

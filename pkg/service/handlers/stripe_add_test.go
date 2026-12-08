@@ -26,6 +26,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/store/stripe"
 	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	subscription_store "github.com/fil-forge/sprue/pkg/store/subscription/memory"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/execution"
 	"github.com/fil-forge/ucantone/server"
@@ -53,6 +54,9 @@ type stripeWorld struct {
 	add          server.Route
 	router       *routing.Service
 	nodeProvider piriclient.Provider
+	// dropResponse leaves the response to a /stripe/add out of the agent
+	// store, as when the server fails to write it.
+	dropResponse bool
 	// failWrite, when set, fails the write of an agent message it returns
 	// true for.
 	failWrite func(msg ucan.Container) bool
@@ -77,11 +81,17 @@ func (s flakyAgentStore) Write(ctx context.Context, msg ucan.Container, index []
 // them.
 func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 	t.Helper()
-	return newStripeWorldOn(t, stripe_store.New(), enclosures, perEnclosure)
+	return newStripeWorldOn(t, stripe_store.New(), noDeadline{}, enclosures, perEnclosure)
 }
 
-// newStripeWorldOn is newStripeWorld over the given stripe store.
-func newStripeWorldOn(t *testing.T, stripes stripe.Store, enclosures, perEnclosure int) *stripeWorld {
+// noDeadline arranges no deadline, for the tests that leave stripes pending.
+type noDeadline struct{}
+
+func (noDeadline) ExpireAt(context.Context, cid.Cid, time.Time) error { return nil }
+
+// newStripeWorldOn is newStripeWorld over the given stripe store and the
+// tasks that expire its stripes.
+func newStripeWorldOn(t *testing.T, stripes stripe.Store, expirer stripetask.Expirer, enclosures, perEnclosure int) *stripeWorld {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
 	uploadService := testutil.WebService
@@ -133,7 +143,7 @@ func newStripeWorldOn(t *testing.T, stripes stripe.Store, enclosures, perEnclosu
 	router := routing.NewService(spStore, policies, logger)
 	nodeProvider := piriclient.NewProvider(uploadService, logger)
 	w.router, w.nodeProvider = router, nodeProvider
-	w.add = NewStripeAddHandler(uploadService, provisioningSvc, router, nodeProvider, flakyAgentStore{w.agentStore, w}, w.stripes, logger)
+	w.add = NewStripeAddHandler(uploadService, provisioningSvc, router, nodeProvider, flakyAgentStore{w.agentStore, w}, w.stripes, expirer, logger)
 	return w
 }
 
@@ -185,7 +195,9 @@ func (w *stripeWorld) send(t *testing.T, inv ucan.Invocation) stripeAddResult {
 		container.WithInvocations(append([]ucan.Invocation{inv}, invs...)...),
 		container.WithReceipts(append([]ucan.Receipt{res.Receipt()}, rcpts...)...),
 	)
-	require.NoError(t, w.agentStore.Write(t.Context(), msg, agent.Index(msg)))
+	if !w.dropResponse {
+		require.NoError(t, w.agentStore.Write(t.Context(), msg, agent.Index(msg)))
+	}
 	if res.Receipt().Out().IsErr() {
 		return out
 	}

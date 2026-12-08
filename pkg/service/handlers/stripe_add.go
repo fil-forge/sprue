@@ -19,6 +19,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	"github.com/fil-forge/sprue/pkg/store/stripe"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/binding"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
@@ -56,7 +57,7 @@ const (
 // slot's piece on its node without a digest, and answers with the put task
 // of every slot and the /stripe/accept task that completes the stripe. The
 // stripe is pending until that task has run.
-func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Service, router *routing.Service, nodeProvider piriclient.Provider, agentStore agent.Store, stripeStore stripe.Store, logger *zap.Logger) server.Route {
+func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Service, router *routing.Service, nodeProvider piriclient.Provider, agentStore agent.Store, stripeStore stripe.Store, expirer stripetask.Expirer, logger *zap.Logger) server.Route {
 	log := logger.With(zap.Stringer("handler", stripecmds.Add))
 	return stripecmds.Add.Route(
 		func(req *binding.Request[*stripecmds.AddArguments], res *binding.Response[*stripecmds.AddOK]) error {
@@ -144,7 +145,7 @@ func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Ser
 				invs = append(invs, slot.inv, putInv)
 				rcpts = append(rcpts, slot.rcpt)
 				puts = append(puts, promise.AwaitOK{Task: putInv.Task().Link()})
-				pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: slot.provider.ID})
+				pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: slot.provider.ID, Allocation: slot.inv.Task().Link()})
 				expires = max(expires, slot.ok.Address.Expires)
 			}
 
@@ -162,8 +163,15 @@ func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Ser
 			invs = append(invs, accInv)
 
 			// The stripe is given up on once no allocation can still take its
-			// piece.
+			// piece. Its deadline is arranged before the stripe is stored, so
+			// that no pending stripe is without one.
+			pending.Accept = accInv.Task().Link()
 			pending.Deadline = time.Unix(expires, 0).Add(stripeAcceptGrace)
+			if err := expirer.ExpireAt(ctx, cause, pending.Deadline); err != nil {
+				log.Error("failed to arrange the stripe's deadline", zap.Error(err))
+				rejectStripeSlots(ctx, nodeProvider, agentStore, slots, log)
+				return fmt.Errorf("arranging the stripe's deadline: %w", err)
+			}
 			if err := stripeStore.AddPending(ctx, pending); err != nil {
 				rejectStripeSlots(ctx, nodeProvider, agentStore, slots, log)
 				if errors.Is(err, stripe.ErrPendingExists) {

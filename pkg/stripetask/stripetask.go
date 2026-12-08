@@ -31,10 +31,10 @@ const (
 	// report. It runs on [taskqueue.Stripe], so the puts of a stripe are
 	// recorded one at a time and each sees the ones before it.
 	ActionPut = "put"
-	// ActionSettle ends a pending stripe whose puts are all concluded: it
-	// accepts the pieces and stores the stripe, or gives the stripe up, and
-	// issues the /stripe/accept receipt either way. It runs on
-	// [taskqueue.Stripe].
+	// ActionSettle ends a pending stripe whose puts are all concluded, or
+	// whose deadline has passed: it accepts the pieces and stores the stripe,
+	// or gives the stripe up, and issues the /stripe/accept receipt either
+	// way. It runs on [taskqueue.Stripe].
 	ActionSettle = "settle"
 	// ActionHold takes a stripe's turn in its space for the task that runs
 	// it, and reports whether the space holds the stripe. It runs on
@@ -48,7 +48,7 @@ const settleWait = 30 * time.Second
 
 // settleRetry is tried when a storage node or the agent store cannot be
 // reached. A stripe still pending after the last attempt is settled again
-// when one of its puts is concluded again.
+// when one of its puts is concluded again, and given up on at its deadline.
 var settleRetry = taskrunner.RetryPolicy{
 	First:      time.Second,
 	Max:        time.Minute,
@@ -73,6 +73,15 @@ type PutRecorder interface {
 	RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.Container, error)
 }
 
+// Expirer gives up on the pending stripes that pass their deadline.
+type Expirer interface {
+	// ExpireAt arranges for the stripe that the /stripe/add task add is
+	// about to allocate to be given up on if it is still pending at
+	// deadline. It is called before the pending stripe is stored, so that no
+	// pending stripe is without its deadline.
+	ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error
+}
+
 // Tasks runs the stripe tasks on a task runner.
 type Tasks struct {
 	runner *taskrunner.Runner
@@ -83,7 +92,10 @@ type Tasks struct {
 	log    *zap.Logger
 }
 
-var _ PutRecorder = (*Tasks)(nil)
+var (
+	_ PutRecorder = (*Tasks)(nil)
+	_ Expirer     = (*Tasks)(nil)
+)
 
 // New registers the stripe tasks' handlers with runner, which must not have
 // started. id signs the /stripe/accept receipts.
@@ -99,6 +111,24 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionHold, err)
 	}
 	return t, nil
+}
+
+func (t *Tasks) ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error {
+	var args bytes.Buffer
+	if err := (&SettleArgs{Expire: true}).MarshalCBOR(&args); err != nil {
+		return fmt.Errorf("encoding settle arguments: %w", err)
+	}
+	_, err := t.runner.Submit(ctx, taskrunner.Spec{
+		Queue:     taskqueue.Stripe,
+		Subject:   taskqueue.StripeSubject(add),
+		Action:    ActionSettle,
+		Args:      args.Bytes(),
+		NotBefore: &deadline,
+	})
+	if err != nil {
+		return fmt.Errorf("submitting the stripe's deadline: %w", err)
+	}
+	return nil
 }
 
 func (t *Tasks) RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.Container, error) {
@@ -209,15 +239,22 @@ func recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) 
 	// Every put is concluded. Settling is submitted each time a conclusion
 	// finds the stripe so, which is how a client has a stripe settled again
 	// after its attempts ran out.
-	settle, err := ex.Submit(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: task.Subject, Action: ActionSettle})
+	var settleArgs bytes.Buffer
+	if err := (&SettleArgs{}).MarshalCBOR(&settleArgs); err != nil {
+		return nil, fmt.Errorf("encoding settle arguments: %w", err)
+	}
+	settle, err := ex.Submit(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: task.Subject, Action: ActionSettle, Args: settleArgs.Bytes()})
 	if err != nil {
 		return nil, fmt.Errorf("submitting %s: %w", ActionSettle, err)
 	}
 	return settle[:], nil
 }
 
-// Unavailable is the [PutRecorder] of a storage backend without task queues.
+// Unavailable stands in for the stripe tasks on a storage backend without
+// task queues.
 type Unavailable struct{}
+
+func (Unavailable) ExpireAt(context.Context, cid.Cid, time.Time) error { return ErrUnavailable }
 
 func (Unavailable) RecordPuts(context.Context, cid.Cid, []Put) (ucan.Container, error) {
 	return nil, ErrUnavailable
