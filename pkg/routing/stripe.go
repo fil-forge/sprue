@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -133,11 +134,20 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 // failureDomain names the failure domain of a path at a level: the path down
 // to that level, since an enclosure's name is only unique within its site. It
 // reports false when the path does not reach the level.
+//
+// Each entry is written with its length, so two different paths never give
+// the same name, whatever characters their entries hold.
 func failureDomain(path []string, level uint64) (string, bool) {
 	if uint64(len(path)) <= level {
 		return "", false
 	}
-	return strings.Join(path[:level+1], "\x00"), true
+	var name strings.Builder
+	for _, entry := range path[:level+1] {
+		name.WriteString(strconv.Itoa(len(entry)))
+		name.WriteByte(':')
+		name.WriteString(entry)
+	}
+	return name.String(), true
 }
 
 // stripeNode is a storage node that can take one slot of a stripe.
