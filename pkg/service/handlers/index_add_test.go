@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/fil-forge/libforge/attestation/didmailto"
 	accesscmds "github.com/fil-forge/libforge/commands/access"
@@ -12,12 +13,15 @@ import (
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	contentcmds "github.com/fil-forge/libforge/commands/content"
 	indexcmds "github.com/fil-forge/libforge/commands/index"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/sprue/internal/testutil"
 	"github.com/fil-forge/sprue/pkg/indexerclient"
 	"github.com/fil-forge/sprue/pkg/provisioning"
 	"github.com/fil-forge/sprue/pkg/service/handlers"
 	consumer_store "github.com/fil-forge/sprue/pkg/store/consumer/memory"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
+	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	subscription_store "github.com/fil-forge/sprue/pkg/store/subscription/memory"
 	"github.com/fil-forge/ucantone/binding"
 	"github.com/fil-forge/ucantone/did"
@@ -109,7 +113,7 @@ func TestIndexAddHandler(t *testing.T) {
 		provisioningSvc := provisioning.NewService(nil, consumerStore, subscriptionStore)
 		blobReg, _ := newBlobRegistry(t)
 
-		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, nil, logger)
+		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, stripe_store.New(), nil, logger)
 
 		space := testutil.RandomIssuer(t)
 		req, res := invokeIndexAdd(t, ctx, alice, uploadService, space, testutil.RandomCID(t))
@@ -135,7 +139,7 @@ func TestIndexAddHandler(t *testing.T) {
 		space := testutil.RandomIssuer(t)
 		require.NoError(t, consumerStore.Add(ctx, uploadService.DID(), space.DID(), aliceAccount, "sub-1", testutil.RandomCID(t)))
 
-		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, nil, logger)
+		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, stripe_store.New(), nil, logger)
 
 		// Index blob is not registered for this space.
 		req, res := invokeIndexAdd(t, ctx, alice, uploadService, space, testutil.RandomCID(t))
@@ -170,7 +174,7 @@ func TestIndexAddHandler(t *testing.T) {
 		indexerCli, err := indexerclient.New(indexerURL, indexerIdent.DID(), uploadService, logger)
 		require.NoError(t, err)
 
-		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, indexerCli, logger)
+		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, stripe_store.New(), indexerCli, logger)
 
 		// /content/retrieve delegation from space → upload service so the
 		// handler can build a proof chain that authorizes the indexer to
@@ -189,6 +193,66 @@ func TestIndexAddHandler(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("accepts an index that is a piece of a stripe the space holds", func(t *testing.T) {
+		blobReg, consumerStore := newBlobRegistry(t)
+		provisioningSvc := provisioning.NewService(
+			[]did.DID{uploadService.DID()},
+			consumerStore,
+			subscription_store.New(),
+		)
+
+		space := testutil.RandomIssuer(t)
+		require.NoError(t, consumerStore.Add(ctx, uploadService.DID(), space.DID(), aliceAccount, "sub-1", testutil.RandomCID(t)))
+
+		// The index is a copy in a stripe of the space, and no blob.
+		indexCID := testutil.RandomCID(t)
+		stripes := stripe_store.New()
+		pending := stripe.Pending{
+			Task:     testutil.RandomCID(t),
+			Space:    space.DID(),
+			Accept:   testutil.RandomCID(t),
+			Scheme:   stripecmds.Copies(2),
+			Size:     512,
+			Deadline: time.Now().Add(time.Hour),
+		}
+		for range 2 {
+			pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: testutil.RandomDID(t), Allocation: testutil.RandomCID(t)})
+		}
+		require.NoError(t, stripes.AddPending(ctx, pending))
+		for slot := range pending.Pieces {
+			_, err := stripes.AcceptPiece(ctx, pending.Task, slot, indexCID.Hash())
+			require.NoError(t, err)
+		}
+
+		indexerIdent := identity.Identity{Issuer: testutil.RandomMultikeyIssuer(t)}
+		indexerSrv := newMockIndexerServer(t, indexerIdent, uploadService, &assertcmds.IndexOK{})
+		indexerCli, err := indexerclient.New(testutil.Must(url.Parse(indexerSrv.URL))(t), indexerIdent.DID(), uploadService, logger)
+		require.NoError(t, err)
+		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, stripes, indexerCli, logger)
+		retrievalAuth, err := contentcmds.Retrieve.Delegate(space, uploadService.DID(), space.DID())
+		require.NoError(t, err)
+		add := func(space ucan.Issuer, auth ucan.Delegation) error {
+			req, res := invokeIndexAdd(t, ctx, alice, uploadService, space, indexCID, execution.WithDelegations(auth))
+			require.NoError(t, handler.Handler([]execution.Batch{{Request: req, Response: res}}))
+			_, err := indexcmds.Add.Unpack(res.Receipt())
+			return err
+		}
+
+		// The pieces of a stripe that is still pending are not the space's.
+		require.ErrorIs(t, add(space, retrievalAuth), indexcmds.ErrIndexNotFound)
+
+		_, _, err = stripes.Complete(ctx, pending.Task, testutil.RandomCID(t), []byte("record"))
+		require.NoError(t, err)
+		require.NoError(t, add(space, retrievalAuth))
+
+		// Another space does not hold the stripe.
+		other := testutil.RandomIssuer(t)
+		require.NoError(t, consumerStore.Add(ctx, uploadService.DID(), other.DID(), aliceAccount, "sub-2", testutil.RandomCID(t)))
+		otherAuth, err := contentcmds.Retrieve.Delegate(other, uploadService.DID(), other.DID())
+		require.NoError(t, err)
+		require.ErrorIs(t, add(other, otherAuth), indexcmds.ErrIndexNotFound)
+	})
+
 	t.Run("configured space with no indexer returns a typed failure", func(t *testing.T) {
 		blobReg, consumerStore := newBlobRegistry(t)
 		subscriptionStore := subscription_store.New()
@@ -205,7 +269,7 @@ func TestIndexAddHandler(t *testing.T) {
 		indexBlob := blobcmds.Blob{Digest: indexCID.Hash(), Size: 512}
 		require.NoError(t, blobReg.Register(ctx, space.DID(), indexBlob, testutil.RandomCID(t)))
 
-		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, nil, logger)
+		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, stripe_store.New(), nil, logger)
 		req, res := invokeIndexAdd(t, ctx, alice, uploadService, space, indexCID)
 
 		var handlerErr error
@@ -242,7 +306,7 @@ func TestIndexAddHandler(t *testing.T) {
 		indexerCli, err := indexerclient.New(indexerURL, indexerIdent.DID(), uploadService, logger)
 		require.NoError(t, err)
 
-		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, indexerCli, logger)
+		handler := handlers.NewIndexAddHandler(id, provisioningSvc, blobReg, stripe_store.New(), indexerCli, logger)
 
 		// No /content/retrieve delegation. The handler invokes /assert/index
 		// without proofs; the indexer accepts it (our mock has no validation

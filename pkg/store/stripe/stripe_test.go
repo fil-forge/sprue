@@ -229,6 +229,16 @@ func TestStripeStore(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, held)
 
+				has, err := s.HasPiece(t.Context(), pending.Space, digests[1])
+				require.NoError(t, err)
+				require.True(t, has)
+				has, err = s.HasPiece(t.Context(), testutil.RandomDID(t), digests[1])
+				require.NoError(t, err)
+				require.False(t, has, "another space")
+				has, err = s.HasPiece(t.Context(), pending.Space, testutil.RandomMultihash(t))
+				require.NoError(t, err)
+				require.False(t, has, "another digest")
+
 				for name, miss := range map[string]func() (bool, error){
 					"another space": func() (bool, error) {
 						return s.HoldsPiece(t.Context(), testutil.RandomDID(t), node, digests[0])
