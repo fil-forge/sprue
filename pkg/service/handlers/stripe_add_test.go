@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,6 +51,23 @@ type stripeWorld struct {
 	agentStore *agent_store.Store
 	stripes    *stripe_store.Store
 	add        server.Route
+	// failWrite, when set, fails the write of an agent message it returns
+	// true for.
+	failWrite func(msg ucan.Container) bool
+}
+
+// flakyAgentStore is the world's agent store with the writes it is told to
+// fail.
+type flakyAgentStore struct {
+	agent.Store
+	w *stripeWorld
+}
+
+func (s flakyAgentStore) Write(ctx context.Context, msg ucan.Container, index []agent.IndexEntry) error {
+	if s.w.failWrite != nil && s.w.failWrite(msg) {
+		return fmt.Errorf("agent store is down")
+	}
+	return s.Store.Write(ctx, msg, index)
 }
 
 // newStripeWorld starts perEnclosure storage nodes in each of enclosures
@@ -105,7 +124,7 @@ func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 
 	router := routing.NewService(spStore, policies, logger)
 	nodeProvider := piriclient.NewProvider(uploadService, logger)
-	w.add = NewStripeAddHandler(uploadService, provisioningSvc, router, nodeProvider, w.agentStore, w.stripes, logger)
+	w.add = NewStripeAddHandler(uploadService, provisioningSvc, router, nodeProvider, flakyAgentStore{w.agentStore, w}, w.stripes, logger)
 	return w
 }
 
@@ -322,6 +341,43 @@ func TestStripeAdd(t *testing.T) {
 		}
 		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
 		require.Equal(t, blobcmds.UnsupportedDigestCodeErrorName, failureName(t, add.receipt))
+	})
+
+	t.Run("reports no node to spare when one node supports the digest code and another does not", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 1)
+		for _, node := range w.nodes {
+			node.unsupported = true
+			break
+		}
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		require.Equal(t, routing.CandidateUnavailableErrorName, failureName(t, add.receipt))
+	})
+
+	t.Run("rejects an allocation it could not record", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 2)
+		// The record of one node's allocation fails once.
+		var mu sync.Mutex
+		var lost did.DID
+		w.failWrite = func(msg ucan.Container) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, inv := range msg.Invocations() {
+				if inv.Command() == blobcmds.Allocate.Command && lost == did.Undef {
+					lost = inv.Subject()
+					return true
+				}
+			}
+			return false
+		}
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		require.Len(t, add.slots, 3)
+
+		require.NotEqual(t, did.Undef, lost)
+		require.Len(t, w.nodes[lost].Allocates(), 1)
+		require.Len(t, w.nodes[lost].Rejects(), 1, "the node is told to drop the allocation that was not recorded")
+		for _, slot := range add.slots {
+			require.NotEqual(t, lost, slot.provider)
+		}
 	})
 
 	t.Run("answers a repeated add with its first result", func(t *testing.T) {

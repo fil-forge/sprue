@@ -259,9 +259,10 @@ func allocateStripe(
 ) ([]stripeSlot, error) {
 	slots := make([]*stripeSlot, len(pieces))
 	var exclusions []did.DID
-	// unsupported records that a node refused the digest code. Once the
-	// nodes run out, that refusal is the answer.
-	unsupported := false
+	// unsupported records that a node refused the digest code, and allocated
+	// that a node took a piece. Once the nodes run out, the refusal is the
+	// answer only if no node showed it supports the code.
+	unsupported, allocated := false, false
 	for {
 		var missing []int
 		var placed []did.DID
@@ -286,7 +287,7 @@ func allocateStripe(
 				}
 			}
 			rejectStripeSlots(ctx, nodeProvider, agentStore, made, log)
-			if unsupported && errors.Is(err, routing.ErrCandidateUnavailable) {
+			if unsupported && !allocated && errors.Is(err, routing.ErrCandidateUnavailable) {
 				log.Warn("no storage node supports the digest code")
 				return nil, blobcmds.ErrUnsupportedDigestCode
 			}
@@ -297,12 +298,13 @@ func allocateStripe(
 		var wg sync.WaitGroup
 		for j, i := range missing {
 			wg.Go(func() {
-				slots[i], errs[j] = allocateStripeSlot(ctx, nodeProvider, agentStore, nodes[j], space, pieces[i], cause)
+				slots[i], errs[j] = allocateStripeSlot(ctx, nodeProvider, agentStore, nodes[j], space, pieces[i], cause, log)
 			})
 		}
 		wg.Wait()
 		for j, i := range missing {
 			if errs[j] == nil {
+				allocated = true
 				continue
 			}
 			log.Warn("failed to allocate stripe piece",
@@ -332,6 +334,7 @@ func allocateStripeSlot(
 	space did.DID,
 	piece blobcmds.BlobSpec,
 	cause cid.Cid,
+	log *zap.Logger,
 ) (*stripeSlot, error) {
 	client, err := nodeProvider.Client(node.ID, node.Endpoint)
 	if err != nil {
@@ -355,10 +358,13 @@ func allocateStripeSlot(
 	if ok.Address == nil {
 		return nil, fmt.Errorf("allocation has no address to send the piece to")
 	}
+	slot := stripeSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}
 	if err := writeAgentMessage(ctx, agentStore, []ucan.Invocation{inv}, []ucan.Receipt{rcpt}); err != nil {
+		// The node made the allocation, and nothing else will know of it.
+		rejectStripeSlots(ctx, nodeProvider, agentStore, []stripeSlot{slot}, log)
 		return nil, fmt.Errorf("writing agent message: %w", err)
 	}
-	return &stripeSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}, nil
+	return &slot, nil
 }
 
 // rejectStripeSlots asks each slot's storage node to drop its allocation, for
