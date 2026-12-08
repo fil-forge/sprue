@@ -8,9 +8,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// testPostgres returns a migrated Postgres for a test, which it skips where
-// Docker is not available. CI on Linux always has Docker, so a test is never
-// skipped everywhere.
+// testPostgres returns a migrated Postgres database of the test's own, in a
+// container the package's tests share. It skips the test where Docker is not
+// available. CI on Linux always has Docker, so a test is never skipped
+// everywhere.
 func testPostgres(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	if !testutil.IsDockerAvailable(t) {
@@ -19,5 +20,5 @@ func testPostgres(t *testing.T) *pgxpool.Pool {
 		}
 		t.SkipNow()
 	}
-	return testutil.CreatePostgres(t)
+	return testutil.CreateSharedPostgres(t)
 }
