@@ -3,9 +3,11 @@
 package taskqueue
 
 import (
+	"github.com/fil-forge/libforge/digestutil"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
 )
 
 // Stripe is the queue of work on one stripe that is not yet complete. Its
@@ -37,11 +39,27 @@ func SpaceStripeSubject(space did.DID, stripe cid.Cid) string {
 	return space.String() + "/" + stripe.String()
 }
 
+// SpacePiece is the queue of work on one piece on one storage node for one
+// space: what a node keeps a claim for. Its subject is [SpacePieceSubject],
+// so the release of a claim never overlaps anything else done with it.
+const SpacePiece = "queue-space-piece"
+
+// spacePieceWorkers is how many claims' tasks one instance runs at once.
+// Each is a round trip to one storage node.
+const spacePieceWorkers = 16
+
+// SpacePieceSubject is the subject on [SpacePiece] of the piece with digest
+// that provider holds for space.
+func SpacePieceSubject(space, provider did.DID, digest multihash.Multihash) string {
+	return space.String() + "/" + provider.String() + "/" + digestutil.Format(digest)
+}
+
 // Queues lists the queues in order: a task may run sync children only on the
 // queues after its own.
 func Queues() []taskrunner.QueueOptions {
 	return []taskrunner.QueueOptions{
 		{Name: Stripe, Workers: stripeWorkers},
 		{Name: SpaceStripe, Workers: spaceStripeWorkers},
+		{Name: SpacePiece, Workers: spacePieceWorkers},
 	}
 }

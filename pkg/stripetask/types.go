@@ -32,6 +32,19 @@ type RemoveArgs struct {
 	Cause []byte `cborgen:"cause"`
 }
 
+// ReleaseArgs are the arguments of the [ActionRelease] task: the piece its
+// subject names, and what its storage node is shown.
+type ReleaseArgs struct {
+	Space    string `cborgen:"space"`
+	Provider string `cborgen:"provider"`
+	Digest   []byte `cborgen:"digest"`
+	// Record is the record of the stripe that was removed.
+	Record []byte `cborgen:"record"`
+	// Cause is the /stripe/remove invocation and the delegations that prove
+	// it, as an encoded container.
+	Cause []byte `cborgen:"cause"`
+}
+
 // HoldArgs are the arguments of the [ActionHold] task: the stripe and the
 // space its subject names.
 type HoldArgs struct {

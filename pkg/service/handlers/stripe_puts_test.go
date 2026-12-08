@@ -113,6 +113,22 @@ func (w *stripePutWorld) releases() map[did.DID][]digestlessRelease {
 	return out
 }
 
+// awaitReleases waits for the nodes to have received n releases in all, and
+// returns them by node.
+func (w *stripePutWorld) awaitReleases(t *testing.T, n int) map[did.DID][]digestlessRelease {
+	t.Helper()
+	count := func() int {
+		total := 0
+		for _, rels := range w.releases() {
+			total += len(rels)
+		}
+		return total
+	}
+	require.Eventually(t, func() bool { return count() >= n }, 10*time.Second, 20*time.Millisecond, "releases received")
+	require.Equal(t, n, count())
+	return w.releases()
+}
+
 // put is the conclusion of slot's /http/put, reporting digest. A nil digest
 // is a put that failed.
 func (w *stripePutWorld) put(t *testing.T, add stripeAddResult, slot int, digest multihash.Multihash) Conclusion {
@@ -458,8 +474,7 @@ func TestStripeRemove(t *testing.T) {
 		require.ErrorIs(t, err, stripe.ErrStripeNotFound)
 
 		// Each node is shown the removal, its proof and the stripe record.
-		released := w.releases()
-		require.Len(t, released, 3)
+		released := w.awaitReleases(t, 3)
 		for _, slot := range add.slots {
 			rels := released[slot.provider]
 			require.Len(t, rels, 1)
@@ -475,12 +490,10 @@ func TestStripeRemove(t *testing.T) {
 			require.Equal(t, ok.Stripe, testutil.Must(record.Link())(t))
 		}
 
-		// Removing it again succeeds and releases nothing more.
+		// Removing it again succeeds and queues no release.
 		_, rcpt = w.removeStripe(t, w.space, ok.Stripe)
 		require.False(t, rcpt.Out().IsErr())
-		for _, rels := range w.releases() {
-			require.Len(t, rels, 1)
-		}
+		w.awaitReleases(t, 3)
 	})
 
 	t.Run("succeeds for a stripe the space does not hold", func(t *testing.T) {
@@ -498,7 +511,7 @@ func TestStripeRemove(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("removes the stripe when a node cannot be reached", func(t *testing.T) {
+	t.Run("tries a release again when its node cannot be reached", func(t *testing.T) {
 		w := newStripePutWorld(t, 3)
 		add, ok := store(t, w, testutil.RandomMultihash(t))
 		w.nodes[add.slots[0].provider].unavailable.Store(1)
@@ -506,8 +519,8 @@ func TestStripeRemove(t *testing.T) {
 		_, rcpt := w.removeStripe(t, w.space, ok.Stripe)
 		require.False(t, rcpt.Out().IsErr())
 		_, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
-		require.ErrorIs(t, err, stripe.ErrStripeNotFound)
-		require.Len(t, w.releases(), 2)
+		require.ErrorIs(t, err, stripe.ErrStripeNotFound, "the removal does not wait for the nodes")
+		w.awaitReleases(t, 3)
 	})
 
 	t.Run("stores a stripe afresh after it was removed", func(t *testing.T) {

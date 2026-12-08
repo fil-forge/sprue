@@ -41,11 +41,27 @@ const (
 	// it, and reports whether the space holds the stripe. It runs on
 	// [taskqueue.SpaceStripe], only as the child of another task.
 	ActionHold = "hold"
-	// ActionRemove removes a stripe from a space and releases its pieces. It
-	// runs on [taskqueue.SpaceStripe], so it never runs while the same
-	// stripe is being accepted in the space.
+	// ActionRemove removes a stripe from a space and queues the release of
+	// its pieces. It runs on [taskqueue.SpaceStripe], so it never runs while
+	// the same stripe is being accepted in the space.
 	ActionRemove = "remove"
+	// ActionRelease asks a storage node to release a space's claim on a
+	// piece of a stripe that was removed. It runs on [taskqueue.SpacePiece].
+	ActionRelease = "release"
 )
+
+// releaseRetry is tried when a storage node cannot be reached. A node checks
+// that the /stripe/remove invocation it is shown is still valid, and an
+// invocation is valid for 30 seconds unless its issuer says otherwise, so
+// later attempts would be refused. A retry holds the subject: a failed
+// attempt may already have released the claim.
+var releaseRetry = taskrunner.RetryPolicy{
+	First:        time.Second,
+	Max:          8 * time.Second,
+	Multiplier:   2,
+	Attempts:     6,
+	HoldsSubject: true,
+}
 
 // settleWait is how long the conclusion of a stripe's last put waits for the
 // stripe to be settled, to answer with its /stripe/accept receipt.
@@ -89,10 +105,10 @@ type Expirer interface {
 
 // Remover removes the stripes a space holds.
 type Remover interface {
-	// Remove removes a stripe from a space and releases each piece's claim
-	// on its storage node. cause is the /stripe/remove invocation, which the
-	// nodes are shown with proofs, the delegations that prove it. Removing a
-	// stripe the space does not hold does nothing.
+	// Remove removes a stripe from a space, and queues the release of each
+	// piece's claim on its storage node. cause is the /stripe/remove
+	// invocation, which the nodes are shown with proofs, the delegations
+	// that prove it. Removing a stripe the space does not hold does nothing.
 	Remove(ctx context.Context, space did.DID, stripe cid.Cid, cause ucan.Invocation, proofs []ucan.Delegation) error
 }
 
@@ -125,8 +141,11 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	if err := runner.Handle(taskqueue.SpaceStripe, ActionHold, hold); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionHold, err)
 	}
-	if err := runner.Handle(taskqueue.SpaceStripe, ActionRemove, t.remove); err != nil {
+	if err := runner.Handle(taskqueue.SpaceStripe, ActionRemove, remove); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionRemove, err)
+	}
+	if err := runner.Handle(taskqueue.SpacePiece, ActionRelease, t.release, taskrunner.WithRetry(releaseRetry)); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpacePiece, ActionRelease, err)
 	}
 	return t, nil
 }
