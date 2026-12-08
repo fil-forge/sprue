@@ -4,7 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
-	"strconv"
+	"net/url"
 	"strings"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -135,19 +135,18 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 // to that level, since an enclosure's name is only unique within its site. It
 // reports false when the path does not reach the level.
 //
-// Each entry is written with its length, so two different paths never give
-// the same name, whatever characters their entries hold.
+// The name is the entries escaped and joined as a path, such as
+// "us-east/site-1/enc-0". Escaping keeps an entry that holds a "/" from
+// running into the next, so two different paths never give the same name.
 func failureDomain(path []string, level uint64) (string, bool) {
 	if uint64(len(path)) <= level {
 		return "", false
 	}
-	var name strings.Builder
+	entries := make([]string, 0, level+1)
 	for _, entry := range path[:level+1] {
-		name.WriteString(strconv.Itoa(len(entry)))
-		name.WriteByte(':')
-		name.WriteString(entry)
+		entries = append(entries, url.PathEscape(entry))
 	}
-	return name.String(), true
+	return strings.Join(entries, "/"), true
 }
 
 // stripeNode is a storage node that can take one slot of a stripe.

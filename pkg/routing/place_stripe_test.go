@@ -169,7 +169,10 @@ func TestFailureDomain(t *testing.T) {
 	// Entries that hold a separator do not run together.
 	require.NotEqual(t, name(1, "a\x00b", "c"), name(1, "a", "b\x00c"))
 	require.NotEqual(t, name(1, "a/b", "c"), name(1, "a", "b/c"))
-	require.NotEqual(t, name(1, "1:a", "b"), name(1, "1", ":a1:b"))
+	require.NotEqual(t, name(1, "a%2Fb", "c"), name(1, "a/b", "c"))
+	// Entries are not resolved as a file path would be.
+	require.NotEqual(t, name(2, "a", "..", "c"), name(2, "b", "..", "c"))
+	require.Equal(t, "us-east/site-1/enc-0", name(2, "us-east", "site-1", "enc-0", "disk-0"))
 
 	_, ok := failureDomain([]string{"us-east", "site-1"}, 2)
 	require.False(t, ok)
