@@ -2,6 +2,7 @@ package stripe_test
 
 import (
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -239,6 +240,77 @@ func TestStripeStore(t *testing.T) {
 				_, inserted, err = s.Complete(t.Context(), other.Task, link, record)
 				require.NoError(t, err)
 				require.True(t, inserted)
+			})
+
+			t.Run("shares no memory with its callers", func(t *testing.T) {
+				pending := newPending(t, 2)
+				require.NoError(t, s.AddPending(t.Context(), pending))
+
+				// Changing what was given, or what came back, changes nothing stored.
+				pending.Scheme.ReedSolomon.K = 99
+				digests := []multihash.Multihash{testutil.RandomMultihash(t), testutil.RandomMultihash(t)}
+				for slot, digest := range digests {
+					given := slices.Clone(digest)
+					got, err := s.AcceptPiece(t.Context(), pending.Task, slot, given)
+					require.NoError(t, err)
+					given[len(given)-1] ^= 0xff
+					got.Pieces[slot].Digest[0] ^= 0xff
+					got.Scheme.ReedSolomon.M = 99
+				}
+				got, err := s.GetPending(t.Context(), pending.Task)
+				require.NoError(t, err)
+				require.Equal(t, stripecmds.ReedSolomon(1, 1, 1024), got.Scheme)
+				for slot, digest := range digests {
+					require.Equal(t, digest, got.Pieces[slot].Digest)
+				}
+
+				link := testutil.RandomCID(t)
+				stored, _, err := s.Complete(t.Context(), pending.Task, link, []byte("record"))
+				require.NoError(t, err)
+				stored.Pieces[0].Digest[0] ^= 0xff
+				stored.Record[0] ^= 0xff
+				held, err := s.Get(t.Context(), pending.Space, link)
+				require.NoError(t, err)
+				require.Equal(t, digests[0], held.Pieces[0].Digest)
+				require.Equal(t, []byte("record"), held.Record)
+			})
+
+			t.Run("a completion made beside a removal returns a whole stripe", func(t *testing.T) {
+				space, link, record := testutil.RandomDID(t), testutil.RandomCID(t), []byte("record")
+				add := func() stripe.Pending {
+					pending := newPending(t, 4)
+					pending.Space = space
+					require.NoError(t, s.AddPending(t.Context(), pending))
+					acceptAll(t, s, pending)
+					return pending
+				}
+				_, _, err := s.Complete(t.Context(), add().Task, link, record)
+				require.NoError(t, err)
+
+				for range 40 {
+					pending := add()
+					var (
+						wg          sync.WaitGroup
+						stored      stripe.Stripe
+						completeErr error
+						removeErr   error
+					)
+					wg.Go(func() { stored, _, completeErr = s.Complete(t.Context(), pending.Task, link, record) })
+					wg.Go(func() { _, removeErr = s.Remove(t.Context(), space, link) })
+					wg.Wait()
+
+					require.NoError(t, completeErr)
+					require.Len(t, stored.Pieces, 4)
+					if removeErr != nil {
+						require.ErrorIs(t, removeErr, stripe.ErrStripeNotFound)
+					}
+					// Whichever went first, the next round starts with the stripe held.
+					if _, err := s.Get(t.Context(), space, link); err != nil {
+						require.ErrorIs(t, err, stripe.ErrStripeNotFound)
+						_, _, err := s.Complete(t.Context(), add().Task, link, record)
+						require.NoError(t, err)
+					}
+				}
 			})
 
 			t.Run("removes a stripe", func(t *testing.T) {
