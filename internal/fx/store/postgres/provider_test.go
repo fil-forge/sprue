@@ -5,9 +5,13 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/fil-forge/libforge/taskrunner"
+	"go.uber.org/fx/fxtest"
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/sprue/internal/config"
+	"github.com/fil-forge/sprue/internal/testutil"
+	"github.com/fil-forge/sprue/pkg/taskqueue"
 )
 
 // A custom S3 endpoint (e.g. MinIO) must authenticate with the credentials from
@@ -91,5 +95,44 @@ func TestNewS3ClientUsePathStyleFromConfig(t *testing.T) {
 				t.Errorf("S3 client UsePathStyle = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The task runner creates its queues' tables and runs tasks once the app has
+// started, and stops with it.
+func TestTaskRunnerRunsWithTheApp(t *testing.T) {
+	if !testutil.IsDockerAvailable(t) {
+		t.SkipNow()
+	}
+	pool := testutil.CreatePostgres(t)
+	lc := fxtest.NewLifecycle(t)
+	runner, err := NewTaskRunner(lc, config.PostgresConfig{}, &MigratedPool{Pool: pool}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewTaskRunner returned error: %v", err)
+	}
+	err = runner.Handle(taskqueue.SpaceStripe, "echo", func(_ context.Context, _ *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+		return task.Args, nil
+	})
+	if err != nil {
+		t.Fatalf("registering handler: %v", err)
+	}
+	lc.RequireStart()
+
+	got, err := runner.Run(t.Context(), taskrunner.Spec{
+		Queue:   taskqueue.SpaceStripe,
+		Subject: taskqueue.SpaceStripeSubject(testutil.RandomDID(t), testutil.RandomCID(t)),
+		Action:  "echo",
+		Args:    []byte("hello"),
+	})
+	if err != nil {
+		t.Fatalf("running a task: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Errorf("task result = %q, want %q", got, "hello")
+	}
+
+	lc.RequireStop()
+	if _, err := runner.Run(t.Context(), taskrunner.Spec{Queue: taskqueue.SpaceStripe, Subject: "s", Action: "echo"}); err == nil {
+		t.Error("a stopped runner ran a task")
 	}
 }
