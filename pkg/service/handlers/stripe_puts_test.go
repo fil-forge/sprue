@@ -396,7 +396,8 @@ func TestStripeAccept(t *testing.T) {
 
 				// Every node is asked to release the piece, and shown that
 				// the stripe failed: its accept task, which names the accept
-				// that made the node's claim, and the failure receipt.
+				// that made the node's claim, and the failure receipt. It is
+				// shown the space's add too, which its allocation names.
 				named := map[cid.Cid]bool{}
 				for _, accept := range add.accArgs.Accept {
 					named[accept.Task] = true
@@ -413,6 +414,8 @@ func TestStripeAccept(t *testing.T) {
 					require.True(t, rel.receipt.Out().IsErr())
 					require.Equal(t, w.uploadService.DID(), rel.receipt.Issuer())
 					require.Empty(t, rel.record)
+					require.NotNil(t, rel.add, "the request carries the stripe add the piece was allocated for")
+					require.Equal(t, add.inv.Link(), rel.add.Link())
 					for _, accept := range w.nodes[node].Accepts() {
 						require.True(t, named[accept.task], "the stripe accept names the task the node accepted with")
 					}

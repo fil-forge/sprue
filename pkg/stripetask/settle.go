@@ -50,7 +50,10 @@ type pendingStripe struct {
 	outcome []byte
 	// accepting says a storage node may have accepted a piece of the stripe.
 	accepting bool
-	pieces    []pendingPiece
+	// cause is the /stripe/add the stripe was allocated for and the
+	// delegations that prove it, as an encoded container.
+	cause  []byte
+	pieces []pendingPiece
 }
 
 // pendingPiece is one slot of a pending stripe.
@@ -74,8 +77,8 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	var scheme []byte
 	var size int64
 	err := db.QueryRow(ctx, `
-		SELECT space, accept, scheme, size, outcome, accepting FROM stripe_pending WHERE task = $1
-	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting)
+		SELECT space, accept, scheme, size, outcome, accepting, cause FROM stripe_pending WHERE task = $1
+	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting, &p.cause)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -351,14 +354,19 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 // no claim made for the stripe has nothing to drop.
 //
 // Each release shows its node the stripe's /stripe/accept and failure, the
-// receipt of that task.
+// receipt of that task, and the /stripe/add its piece was allocated for.
 func (t *Tasks) releaseAccepted(ctx context.Context, ex *taskrunner.Exec, pending *pendingStripe, failure ucan.Receipt) error {
 	accInv, err := t.agent.GetInvocation(ctx, pending.accept)
 	if err != nil {
 		return retry("getting the stripe accept invocation: %w", err)
 	}
+	added, err := container.Decode(pending.cause)
+	if err != nil {
+		return broken("decoding the stripe add the stripe was allocated for: %w", err)
+	}
 	cause, err := container.Encode(container.Raw, container.New(
-		container.WithInvocations(accInv),
+		container.WithInvocations(append([]ucan.Invocation{accInv}, added.Invocations()...)...),
+		container.WithDelegations(added.Delegations()...),
 		container.WithReceipts(failure),
 	))
 	if err != nil {

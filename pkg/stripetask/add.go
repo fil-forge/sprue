@@ -68,16 +68,26 @@ type Allocator interface {
 	// A stripe that cannot be placed fails with the error that says why:
 	// [routing.ErrNoRoutingPolicy], [routing.ErrInsufficientFailureDomains],
 	// [routing.ErrCandidateUnavailable] or [blobcmds.ErrUnsupportedDigestCode].
-	Allocate(ctx context.Context, add cid.Cid, space did.DID, args *stripecmds.AddArguments) (Allocation, error)
+	Allocate(ctx context.Context, add ucan.Invocation, proofs []ucan.Delegation, space did.DID, args *stripecmds.AddArguments) (Allocation, error)
 }
 
-func (t *Tasks) Allocate(ctx context.Context, add cid.Cid, space did.DID, args *stripecmds.AddArguments) (Allocation, error) {
+func (t *Tasks) Allocate(ctx context.Context, inv ucan.Invocation, proofs []ucan.Delegation, space did.DID, args *stripecmds.AddArguments) (Allocation, error) {
+	add := inv.Task().Link()
 	var arguments bytes.Buffer
 	if err := args.MarshalCBOR(&arguments); err != nil {
 		return Allocation{}, fmt.Errorf("encoding stripe add arguments: %w", err)
 	}
+	// A node asked to release a piece of the stripe, should it fail, is
+	// shown that the space asked for the stripe.
+	cause, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(inv),
+		container.WithDelegations(proofs...),
+	))
+	if err != nil {
+		return Allocation{}, fmt.Errorf("encoding the cause: %w", err)
+	}
 	var taskArgs bytes.Buffer
-	if err := (&AllocateArgs{Space: space.String(), Arguments: arguments.Bytes()}).MarshalCBOR(&taskArgs); err != nil {
+	if err := (&AllocateArgs{Space: space.String(), Arguments: arguments.Bytes(), Cause: cause}).MarshalCBOR(&taskArgs); err != nil {
 		return Allocation{}, fmt.Errorf("encoding allocate arguments: %w", err)
 	}
 	// The add does not start once its caller's own deadline has passed.
@@ -182,7 +192,7 @@ func (t *Tasks) allocate(ctx context.Context, ex *taskrunner.Exec, task taskrunn
 		return nil, fmt.Errorf("allocating stripe: %w", err)
 	}
 	// From here a failure leaves the allocations without a stripe.
-	result, err := t.storePending(ctx, ex, task.Subject, add, space, &addArgs, pieces, slots)
+	result, err := t.storePending(ctx, ex, task.Subject, add, args.Cause, space, &addArgs, pieces, slots)
 	if err != nil {
 		rejectSlots(ctx, t.nodes, t.agent, slots, log)
 		return nil, err
@@ -198,6 +208,7 @@ func (t *Tasks) storePending(
 	ex *taskrunner.Exec,
 	subject string,
 	add cid.Cid,
+	cause []byte,
 	space did.DID,
 	args *stripecmds.AddArguments,
 	pieces []blobcmds.BlobSpec,
@@ -250,9 +261,9 @@ func (t *Tasks) storePending(
 		return nil, fmt.Errorf("encoding scheme: %w", err)
 	}
 	if err := ex.Write(ctx, `
-		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline); err != nil {
+		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline, cause)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline, cause); err != nil {
 		return nil, fmt.Errorf("storing pending stripe: %w", err)
 	}
 	for i, slot := range slots {

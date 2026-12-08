@@ -311,7 +311,7 @@ func recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) 
 // task queues.
 type Unavailable struct{}
 
-func (Unavailable) Allocate(context.Context, cid.Cid, did.DID, *stripecmds.AddArguments) (Allocation, error) {
+func (Unavailable) Allocate(context.Context, ucan.Invocation, []ucan.Delegation, did.DID, *stripecmds.AddArguments) (Allocation, error) {
 	return Allocation{}, ErrUnavailable
 }
 

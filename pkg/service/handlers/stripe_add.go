@@ -85,7 +85,8 @@ func NewStripeAddHandler(provisioningSvc *provisioning.Service, agentStore agent
 			// The stripe is allocated in its turn on the stripe's queue, so
 			// the same invocation delivered again, even at the same moment,
 			// finds the allocations of the first.
-			alloc, err := allocator.Allocate(ctx, cause, space, args)
+			proofs := containerDelegations(req.Metadata(), req.Invocation().Proofs())
+			alloc, err := allocator.Allocate(ctx, req.Invocation(), proofs, space, args)
 			if err != nil {
 				for _, failure := range []error{
 					routing.ErrNoRoutingPolicy,

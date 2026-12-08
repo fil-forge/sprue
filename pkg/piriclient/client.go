@@ -371,6 +371,9 @@ type ReleaseRequest struct {
 	// CauseReceipts are sent with the cause: the receipt of a /stripe/accept
 	// that failed.
 	CauseReceipts []ucan.Receipt
+	// CauseEvidence are invocations sent with the cause: the /stripe/add a
+	// piece of a failed stripe was allocated for, proved by CauseProofs.
+	CauseEvidence []ucan.Invocation
 }
 
 // Release sends a /blob/release invocation to the piri node, releasing the
@@ -395,7 +398,7 @@ func (c *Client) Release(ctx context.Context, req *ReleaseRequest, proofStore uc
 		c.logger,
 		inv,
 		execution.WithDelegations(prfs...),
-		execution.WithInvocations(req.Cause),
+		execution.WithInvocations(append([]ucan.Invocation{req.Cause}, req.CauseEvidence...)...),
 		execution.WithDelegations(req.CauseProofs...),
 		execution.WithReceipts(req.CauseReceipts...),
 	)

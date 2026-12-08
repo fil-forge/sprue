@@ -14,6 +14,7 @@ import (
 	assertcmds "github.com/fil-forge/libforge/commands/assert"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	httpcmds "github.com/fil-forge/libforge/commands/http"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/sprue/internal/testutil"
 	"github.com/fil-forge/sprue/pkg/httpput"
@@ -77,6 +78,8 @@ type digestlessRelease struct {
 	record []byte
 	// receipt is the receipt of the cause, when the request carried it.
 	receipt ucan.Receipt
+	// add is the /stripe/add invocation the request carried, if any.
+	add ucan.Invocation
 }
 
 // digestlessPiri is a storage node that allocates without a digest and, on
@@ -220,6 +223,9 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 			for _, inv := range meta.Invocations() {
 				if inv.Task().Link() == rel.args.Cause {
 					rel.cause = inv
+				}
+				if inv.Command() == stripecmds.Add.Command {
+					rel.add = inv
 				}
 			}
 			rel.proofs = len(meta.Delegations())

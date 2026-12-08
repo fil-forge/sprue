@@ -111,8 +111,9 @@ func remove(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]b
 // For a stripe that was removed, the node is shown the /stripe/remove
 // invocation as the cause, and the stripe record, which shows that the stripe
 // the invocation names has the piece. For a stripe that failed, it is shown
-// the /stripe/accept invocation and its failure receipt, and it releases the
-// claim only if one of the accepts that task names made it. A node that
+// the /stripe/accept invocation and its failure receipt, and the /stripe/add
+// the piece was allocated for. It releases the claim only if one of the
+// accepts that task names made it, for an allocation made for that add. A node that
 // cannot be reached is tried again. A node that refuses
 // is not: nothing a later attempt sends would differ.
 func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
@@ -133,9 +134,12 @@ func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunne
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding the cause: %w", err))
 	}
 	var cause ucan.Invocation
+	var evidence []ucan.Invocation
 	var options []invocation.Option
 	for _, inv := range causeCt.Invocations() {
 		switch inv.Command() {
+		case stripecmds.Add.Command:
+			evidence = append(evidence, inv)
 		case stripecmds.Remove.Command:
 			cause = inv
 			options = []invocation.Option{invocation.WithMetadata(datamodel.Map{blobcmds.StripeRecordMetadataKey: args.Record})}
@@ -198,6 +202,7 @@ func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunne
 		Cause:         cause,
 		CauseProofs:   causeCt.Delegations(),
 		CauseReceipts: causeCt.Receipts(),
+		CauseEvidence: evidence,
 	}, ucanlib.NewContainerProofStore(info.Proofs), options...)
 	if err != nil {
 		var refusal edm.ErrorModel
