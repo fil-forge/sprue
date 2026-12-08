@@ -212,6 +212,46 @@ func TestStripeStore(t *testing.T) {
 				require.ErrorIs(t, err, stripe.ErrStripeNotFound)
 			})
 
+			t.Run("tells whether a stripe has a piece on a node", func(t *testing.T) {
+				pending := newPending(t, 3)
+				require.NoError(t, s.AddPending(t.Context(), pending))
+				link := testutil.RandomCID(t)
+				node := pending.Pieces[0].Provider
+
+				digests := acceptAll(t, s, pending)
+				held, err := s.HoldsPiece(t.Context(), pending.Space, node, digests[0])
+				require.NoError(t, err)
+				require.False(t, held, "a pending stripe is not one the space holds")
+
+				_, _, err = s.Complete(t.Context(), pending.Task, link, []byte("record"))
+				require.NoError(t, err)
+				held, err = s.HoldsPiece(t.Context(), pending.Space, node, digests[0])
+				require.NoError(t, err)
+				require.True(t, held)
+
+				for name, miss := range map[string]func() (bool, error){
+					"another space": func() (bool, error) {
+						return s.HoldsPiece(t.Context(), testutil.RandomDID(t), node, digests[0])
+					},
+					"another node": func() (bool, error) {
+						return s.HoldsPiece(t.Context(), pending.Space, testutil.RandomDID(t), digests[0])
+					},
+					"another digest": func() (bool, error) {
+						return s.HoldsPiece(t.Context(), pending.Space, node, testutil.RandomMultihash(t))
+					},
+				} {
+					held, err := miss()
+					require.NoError(t, err)
+					require.False(t, held, name)
+				}
+
+				_, err = s.Remove(t.Context(), pending.Space, link)
+				require.NoError(t, err)
+				held, err = s.HoldsPiece(t.Context(), pending.Space, node, digests[0])
+				require.NoError(t, err)
+				require.False(t, held)
+			})
+
 			t.Run("keeps the stripe a space already holds", func(t *testing.T) {
 				first := newPending(t, 2)
 				require.NoError(t, s.AddPending(t.Context(), first))

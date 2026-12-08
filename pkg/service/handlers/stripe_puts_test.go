@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -13,6 +14,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	blob_registry "github.com/fil-forge/sprue/pkg/store/blob_registry/memory"
 	metrics_store "github.com/fil-forge/sprue/pkg/store/metrics/memory"
+	replica_store "github.com/fil-forge/sprue/pkg/store/replica/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	"github.com/fil-forge/sprue/pkg/store/stripe"
 	pgstripe "github.com/fil-forge/sprue/pkg/store/stripe/postgres"
@@ -27,6 +29,7 @@ import (
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/fil-forge/ucantone/ucan/invocation"
+	"github.com/fil-forge/ucantone/ucan/promise"
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
@@ -41,7 +44,9 @@ type stripePutWorld struct {
 	blobReg  *blob_registry.Store
 	conclude ConclusionHandler
 	remove   server.Route
-	runner   *taskrunner.Runner
+	// blobRemove is /blob/remove over the same stores.
+	blobRemove server.Route
+	runner     *taskrunner.Runner
 }
 
 // newStripePutWorld starts a node in each of enclosures enclosures.
@@ -60,13 +65,15 @@ func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 		blobReg:     blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
 		runner:      runner,
 	}
-	tasks, err = stripetask.New(runner, w.uploadService, w.router, w.nodeProvider, w.agentStore, logger)
+	replicas := replica_store.New()
+	tasks, err = stripetask.New(runner, w.uploadService, w.router, w.nodeProvider, w.agentStore, w.blobReg, replicas, logger)
 	require.NoError(t, err)
 	require.NoError(t, runner.Migrate(t.Context()))
 	require.NoError(t, runner.Start(t.Context()))
 	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
 	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, tasks, logger)
 	w.remove = NewStripeRemoveHandler(tasks, logger)
+	w.blobRemove = NewBlobRemoveHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, replicas, w.stripes, logger)
 	return w
 }
 
@@ -111,6 +118,49 @@ func (w *stripePutWorld) releases() map[did.DID][]digestlessRelease {
 		}
 	}
 	return out
+}
+
+// registerBlob lists a blob with digest in the space as one that node
+// accepted, with the receipt chain that says so.
+func (w *stripePutWorld) registerBlob(t *testing.T, node did.DID, digest multihash.Multihash) {
+	t.Helper()
+	blob := blobcmds.Blob{Digest: digest, Size: 1024}
+	accInv := testutil.Must(blobcmds.Accept.Invoke(w.uploadService, node, &blobcmds.AcceptArguments{
+		Space: w.space.DID(),
+		Blob:  blobcmds.SpecFromBlob(blob),
+		Put:   promise.AwaitOK{Task: testutil.RandomCID(t)},
+	}, invocation.WithAudience(node)))(t)
+	add := testutil.RandomCID(t)
+	addRcpt := testutil.Must(receipt.IssueOK(w.uploadService, add, &blobcmds.AddOK{Site: promise.AwaitOK{Task: accInv.Task().Link()}}))(t)
+	msg := container.New(container.WithInvocations(accInv), container.WithReceipts(addRcpt))
+	require.NoError(t, w.agentStore.Write(t.Context(), msg, agent.Index(msg)))
+	require.NoError(t, w.blobReg.Register(t.Context(), w.space.DID(), blob, add))
+}
+
+// removeBlob invokes /blob/remove on the space.
+func (w *stripePutWorld) removeBlob(t *testing.T, digest multihash.Multihash) ucan.Receipt {
+	t.Helper()
+	inv := testutil.Must(blobcmds.Remove.Invoke(w.space, w.space.DID(), &blobcmds.RemoveArguments{Digest: digest},
+		invocation.WithAudience(w.uploadService.DID())))(t)
+	req := execution.NewRequest(t.Context(), inv)
+	res := testutil.Must(execution.NewResponse(inv.Task().Link(), execution.WithIssuer(w.uploadService)))(t)
+	require.NoError(t, w.blobRemove.Handler([]execution.Batch{{Request: req, Response: res}}))
+	return res.Receipt()
+}
+
+// releasesDone waits for every release queued for digest to have run.
+func (w *stripePutWorld) releasesDone(t *testing.T, digest multihash.Multihash) {
+	t.Helper()
+	var subjects []string
+	for node := range w.nodes {
+		subjects = append(subjects, taskqueue.SpacePieceSubject(w.space.DID(), node, digest))
+	}
+	pending, err := w.runner.Pending(t.Context(), taskqueue.SpacePiece, subjects)
+	require.NoError(t, err)
+	for _, ids := range pending {
+		_, err := w.runner.WaitAll(t.Context(), taskqueue.SpacePiece, ids...)
+		require.NoError(t, err)
+	}
 }
 
 // awaitReleases waits for the nodes to have received n releases in all, and
@@ -536,5 +586,70 @@ func TestStripeRemove(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, add.inv.Task().Link(), stored.Cause)
 		require.Empty(t, w.rejects())
+	})
+}
+
+func TestStripeReferences(t *testing.T) {
+	ctx := t.Context()
+	// store adds a copies stripe of three of size bytes and concludes its
+	// puts. With three nodes, every stripe has a piece on each.
+	store := func(t *testing.T, w *stripePutWorld, size uint64, digest multihash.Multihash) stripecmds.AcceptOK {
+		t.Helper()
+		add := w.addStripe(t, stripecmds.Copies(3), size)
+		return w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+	}
+
+	t.Run("releases a piece two stripes share when the last one is removed", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		first := store(t, w, 1024, digest)
+		second := store(t, w, 2048, digest)
+		require.NotEqual(t, first.Stripe, second.Stripe)
+
+		w.removeStripe(t, w.space, first.Stripe)
+		w.releasesDone(t, digest)
+		require.Empty(t, w.releases(), "the other stripe relies on every claim")
+
+		inv, _ := w.removeStripe(t, w.space, second.Stripe)
+		for _, rels := range w.awaitReleases(t, 3) {
+			require.Len(t, rels, 1)
+			require.Equal(t, inv.Task().Link(), rels[0].args.Cause)
+		}
+	})
+
+	t.Run("leaves the claim a blob relies on", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		ok := w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+		shared := add.slots[0].provider
+		w.registerBlob(t, shared, digest)
+
+		w.removeStripe(t, w.space, ok.Stripe)
+		released := w.awaitReleases(t, 2)
+		w.releasesDone(t, digest)
+		require.Empty(t, released[shared], "the blob's node keeps its claim")
+		require.Len(t, w.releases(), 2)
+
+		// The blob's removal releases it.
+		require.False(t, w.removeBlob(t, digest).Out().IsErr())
+		require.Len(t, w.releases()[shared], 1)
+	})
+
+	t.Run("leaves the claim a piece relies on when the blob is removed", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		ok := w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+		w.registerBlob(t, add.slots[0].provider, digest)
+
+		require.False(t, w.removeBlob(t, digest).Out().IsErr())
+		_, err := w.blobReg.Get(ctx, w.space.DID(), digest)
+		require.Error(t, err, "the blob is removed from the space")
+		require.Empty(t, w.releases(), "the stripe's piece relies on the claim")
+
+		// The stripe's removal releases all three.
+		w.removeStripe(t, w.space, ok.Stripe)
+		w.awaitReleases(t, 3)
 	})
 }

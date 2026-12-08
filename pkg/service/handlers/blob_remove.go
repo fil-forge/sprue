@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	blobregistry "github.com/fil-forge/sprue/pkg/store/blob_registry"
 	"github.com/fil-forge/sprue/pkg/store/replica"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
 	"github.com/fil-forge/ucantone/binding"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
@@ -31,7 +31,7 @@ import (
 // skipped rather than failing the removal — piri's handler is idempotent and
 // unclaimed allocations expire, so stragglers are reconciled by provider-side
 // hygiene. Removing an unregistered blob is idempotent success.
-func NewBlobRemoveHandler(router *routing.Service, nodeProvider piriclient.Provider, agentStore agent.Store, blobRegistry blobregistry.Store, replicaStore replica.Store, logger *zap.Logger) server.Route {
+func NewBlobRemoveHandler(router *routing.Service, nodeProvider piriclient.Provider, agentStore agent.Store, blobRegistry blobregistry.Store, replicaStore replica.Store, stripeStore stripe.Store, logger *zap.Logger) server.Route {
 	log := logger.With(zap.Stringer("handler", blobcmds.Remove))
 	return blobcmds.Remove.Route(
 		func(req *binding.Request[*blobcmds.RemoveArguments], res *binding.Response[*blobcmds.RemoveOK]) error {
@@ -58,7 +58,7 @@ func NewBlobRemoveHandler(router *routing.Service, nodeProvider piriclient.Provi
 			// primary (recovered from the registration's receipt chain) and
 			// any replicas.
 			providers := map[did.DID]struct{}{}
-			primary, err := primaryProviderForBlob(req.Context(), agentStore, reg.Cause)
+			primary, err := agent.BlobProvider(req.Context(), agentStore, reg.Cause)
 			if err != nil {
 				log.Warn("failed to recover primary provider from receipt chain", zap.Error(err))
 			} else {
@@ -81,6 +81,20 @@ func NewBlobRemoveHandler(router *routing.Service, nodeProvider piriclient.Provi
 			// retry if every forward fails.
 			causeProofs := containerDelegations(req.Metadata(), req.Invocation().Proofs())
 			for provider := range providers {
+				// A node keeps one claim for a digest in a space, and a
+				// piece of one of the space's stripes may rely on it. The
+				// claim then stays until the stripe is removed.
+				held, err := stripeStore.HoldsPiece(req.Context(), space, provider, args.Digest)
+				if err != nil {
+					log.Warn("failed to check for a stripe piece, leaving the provider's claim",
+						zap.Stringer("provider", provider), zap.Error(err))
+					continue
+				}
+				if held {
+					log.Debug("a stripe piece relies on the provider's claim, not releasing",
+						zap.Stringer("provider", provider))
+					continue
+				}
 				if err := forwardBlobRelease(req.Context(), router, nodeProvider, agentStore, provider, space, args.Digest, req.Invocation(), causeProofs); err != nil {
 					log.Warn("failed to forward blob release to provider",
 						zap.Stringer("provider", provider), zap.Error(err))
@@ -98,34 +112,6 @@ func NewBlobRemoveHandler(router *routing.Service, nodeProvider piriclient.Provi
 			return res.SetSuccess(&blobcmds.RemoveOK{})
 		},
 	)
-}
-
-// primaryProviderForBlob recovers the storage provider that holds the primary
-// copy of a registered blob by walking the registration's receipt chain: the
-// registration cause is the /blob/add task, whose receipt's Site
-// promise points at the /blob/accept invocation, whose subject is the
-// provider. (Mirrors the chain walk in NewBlobAddHandler's already-registered
-// branch.)
-func primaryProviderForBlob(ctx context.Context, agentStore agent.Store, cause cid.Cid) (did.DID, error) {
-	addRcpt, err := agentStore.GetReceipt(ctx, cause)
-	if err != nil {
-		return did.Undef, fmt.Errorf("getting receipt for blob registration: %w", err)
-	}
-	if addRcpt.Out().IsErr() {
-		return did.Undef, fmt.Errorf("blob registration receipt contains failure")
-	}
-
-	o, _ := addRcpt.Out().Unpack()
-	var addOK blobcmds.AddOK
-	if err := addOK.UnmarshalCBOR(bytes.NewReader(o)); err != nil {
-		return did.Undef, fmt.Errorf("unmarshaling add OK result: %w", err)
-	}
-
-	accInv, err := agentStore.GetInvocation(ctx, addOK.Site.Task)
-	if err != nil {
-		return did.Undef, fmt.Errorf("getting invocation for blob accept: %w", err)
-	}
-	return accInv.Subject(), nil
 }
 
 // forwardBlobRelease sends /blob/release {space, digest, cause} to a single

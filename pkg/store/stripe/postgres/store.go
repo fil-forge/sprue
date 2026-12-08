@@ -367,3 +367,14 @@ func formatDigest(digest multihash.Multihash) *string {
 	s := digestutil.Format(digest)
 	return &s
 }
+
+func (s *Store) HoldsPiece(ctx context.Context, space did.DID, provider did.DID, digest multihash.Multihash) (bool, error) {
+	var held bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM stripe_piece WHERE space = $1 AND provider = $2 AND digest = $3)
+	`, space.String(), provider.String(), digestutil.Format(digest)).Scan(&held)
+	if err != nil {
+		return false, fmt.Errorf("checking for stripe piece: %w", err)
+	}
+	return held, nil
+}
