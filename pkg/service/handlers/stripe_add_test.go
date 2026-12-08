@@ -398,6 +398,35 @@ func TestStripeAdd(t *testing.T) {
 	})
 }
 
+// The same invocation delivered twice at once is one add: both deliveries get
+// the same result, and only one set of allocations is kept.
+func TestStripeAddTwiceAtOnce(t *testing.T) {
+	for range 10 {
+		w := newStripeWorld(t, 3, 2)
+		inv := w.invoke(t, w.space.DID(), &stripecmds.AddArguments{
+			Scheme: stripecmds.ReedSolomon(2, 1, 4), Size: 10, DigestCode: multihash.SHA2_256,
+		})
+		var wg sync.WaitGroup
+		results := make([]stripeAddResult, 2)
+		for i := range results {
+			wg.Go(func() { results[i] = w.send(t, inv) })
+		}
+		wg.Wait()
+
+		for _, result := range results {
+			require.False(t, result.receipt.Out().IsErr())
+			require.Len(t, result.slots, 3)
+		}
+		require.Equal(t, results[0].accInv.Link(), results[1].accInv.Link())
+
+		kept := 0
+		for _, node := range w.nodes {
+			kept += len(node.Allocates()) - len(node.Rejects())
+		}
+		require.Equal(t, 3, kept, "the allocations of one delivery are kept")
+	}
+}
+
 func TestStripeAddRefusals(t *testing.T) {
 	sha256 := uint64(multihash.SHA2_256)
 	tests := []struct {

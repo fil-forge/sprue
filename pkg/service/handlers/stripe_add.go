@@ -43,6 +43,11 @@ const (
 	// stripeAcceptGrace is how long past the expiry of its last allocation a
 	// pending stripe is kept, for accepts in flight.
 	stripeAcceptGrace = 5 * time.Minute
+	// stripeReplayWait is how long an add waits for the result of the same
+	// invocation running beside it, which it checks for every
+	// stripeReplayPoll.
+	stripeReplayWait = 2 * time.Second
+	stripeReplayPoll = 50 * time.Millisecond
 )
 
 // NewStripeAddHandler stores a chunk of data in a space as a stripe: it
@@ -159,8 +164,19 @@ func NewStripeAddHandler(id identity.Identity, provisioningSvc *provisioning.Ser
 			// piece.
 			pending.Deadline = time.Unix(expires, 0).Add(stripeAcceptGrace)
 			if err := stripeStore.AddPending(ctx, pending); err != nil {
-				log.Error("failed to store pending stripe", zap.Error(err))
 				rejectStripeSlots(ctx, nodeProvider, agentStore, slots, log)
+				if errors.Is(err, stripe.ErrPendingExists) {
+					// The same invocation ran beside this one and got there
+					// first. Its result is the answer, once it is recorded.
+					log.Debug("stripe add ran twice at once, replaying the other")
+					prior, err := awaitReceipt(ctx, agentStore, cause, stripeReplayWait)
+					if err != nil {
+						log.Error("failed to get the result of a stripe add that ran at the same time", zap.Error(err))
+						return fmt.Errorf("getting the result of a stripe add that ran at the same time: %w", err)
+					}
+					return replayStripeAdd(ctx, agentStore, prior, res, log)
+				}
+				log.Error("failed to store pending stripe", zap.Error(err))
 				return fmt.Errorf("storing pending stripe: %w", err)
 			}
 
@@ -395,6 +411,26 @@ func rejectStripeSlots(ctx context.Context, nodeProvider piriclient.Provider, ag
 		})
 	}
 	wg.Wait()
+}
+
+// awaitReceipt returns the receipt of a task, waiting up to wait for one to
+// be recorded.
+func awaitReceipt(ctx context.Context, agentStore agent.Store, task cid.Cid, wait time.Duration) (ucan.Receipt, error) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	ticker := time.NewTicker(stripeReplayPoll)
+	defer ticker.Stop()
+	for {
+		rcpt, err := agentStore.GetReceipt(ctx, task)
+		if err == nil || !errors.Is(err, agent.ErrReceiptNotFound) {
+			return rcpt, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-ticker.C:
+		}
+	}
 }
 
 // replayStripeAdd answers a /stripe/add with the result of an add that
