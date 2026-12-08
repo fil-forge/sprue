@@ -5,12 +5,15 @@
 -- /stripe/add task link, and scheme is the DAG-CBOR scheme from its
 -- arguments.
 --
+-- accept is the /stripe/accept task the stripe's receipt is issued for.
+--
 -- outcome is the stripe's /stripe/accept receipt with the invocations it
 -- names, as an encoded container. It is set once the outcome is decided, and
 -- the row is deleted once it is published.
 CREATE TABLE stripe_pending (
     task        TEXT        PRIMARY KEY,
     space       TEXT        NOT NULL,
+    accept      TEXT        NOT NULL,
     scheme      BYTEA       NOT NULL,
     size        BIGINT      NOT NULL,
     deadline    TIMESTAMPTZ NOT NULL,
@@ -20,6 +23,9 @@ CREATE TABLE stripe_pending (
 
 -- The storage node allocated for each slot of a pending stripe. digest is
 -- NULL until the node accepts the slot's piece.
+--
+-- allocation is the slot's /blob/allocate task, which its storage node is
+-- asked to reject when the stripe is given up on.
 --
 -- failed marks a slot whose /http/put was concluded with a failure, or with no
 -- digest of the stripe's hash function. A slot has a digest or is failed,
@@ -31,6 +37,7 @@ CREATE TABLE stripe_pending_piece (
     task     TEXT    NOT NULL REFERENCES stripe_pending (task) ON DELETE CASCADE,
     slot     INTEGER NOT NULL,
     provider TEXT    NOT NULL,
+    allocation TEXT  NOT NULL,
     digest   TEXT,
     failed   BOOLEAN NOT NULL DEFAULT FALSE,
     put      BYTEA,
