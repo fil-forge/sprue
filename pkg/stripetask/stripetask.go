@@ -40,15 +40,15 @@ const (
 	// [taskqueue.Stripe], so a /stripe/add delivered twice is allocated once.
 	ActionAllocate = "allocate"
 	// ActionPut records what concluded /http/put tasks reported for the slots
-	// of one pending stripe, and submits [ActionSettle] once every slot has a
+	// of one pending stripe, and submits [ActionAccept] once every slot has a
 	// report. It runs on [taskqueue.Stripe], so the puts of a stripe are
 	// recorded one at a time and each sees the ones before it.
 	ActionPut = "put"
-	// ActionSettle ends a pending stripe whose puts are all concluded, or
-	// whose deadline has passed: it accepts the pieces and stores the stripe,
-	// or gives the stripe up, and issues the /stripe/accept receipt either
-	// way. It runs on [taskqueue.Stripe].
-	ActionSettle = "settle"
+	// ActionAccept runs the /stripe/accept of a pending stripe whose puts
+	// are all concluded, or whose deadline has passed: it accepts the pieces
+	// and stores the stripe, or gives the stripe up, and issues the receipt
+	// either way. It runs on [taskqueue.Stripe].
+	ActionAccept = "accept"
 	// ActionForget deletes the record of a settled stripe once its
 	// /stripe/add can no longer be delivered again. It runs on
 	// [taskqueue.Stripe].
@@ -86,14 +86,14 @@ var releaseRetry = taskrunner.RetryPolicy{
 	HoldsSubject: true,
 }
 
-// settleWait is how long the conclusion of a stripe's last put waits for the
+// acceptWait is how long the conclusion of a stripe's last put waits for the
 // stripe to be settled, to answer with its /stripe/accept receipt.
-const settleWait = 30 * time.Second
+const acceptWait = 30 * time.Second
 
-// settleRetry is tried when a storage node cannot be reached, or the agent
+// acceptRetry is tried when a storage node cannot be reached, or the agent
 // store that the outcome is published to. A stripe still pending after the last attempt is settled again
 // when one of its puts is concluded again, and given up on at its deadline.
-var settleRetry = taskrunner.RetryPolicy{
+var acceptRetry = taskrunner.RetryPolicy{
 	First:      time.Second,
 	Max:        time.Minute,
 	Multiplier: 2,
@@ -167,8 +167,8 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	if err := runner.Handle(taskqueue.Stripe, ActionPut, t.recordPuts); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionPut, err)
 	}
-	if err := runner.Handle(taskqueue.Stripe, ActionSettle, t.settle, taskrunner.WithRetry(settleRetry)); err != nil {
-		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionSettle, err)
+	if err := runner.Handle(taskqueue.Stripe, ActionAccept, t.accept, taskrunner.WithRetry(acceptRetry)); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionAccept, err)
 	}
 	if err := runner.Handle(taskqueue.Stripe, ActionForget, forget, taskrunner.WithRetry(forgetRetry)); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionForget, err)
@@ -217,7 +217,7 @@ func (t *Tasks) RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.C
 	if err := (&PutArgs{Puts: puts}).MarshalCBOR(&args); err != nil {
 		return nil, fmt.Errorf("encoding puts: %w", err)
 	}
-	settle, err := t.runner.Run(ctx, taskrunner.Spec{
+	accept, err := t.runner.Run(ctx, taskrunner.Spec{
 		Queue:   taskqueue.Stripe,
 		Subject: taskqueue.StripeSubject(add),
 		Action:  ActionPut,
@@ -226,7 +226,7 @@ func (t *Tasks) RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.C
 	if err != nil {
 		return nil, fmt.Errorf("recording stripe puts: %w", err)
 	}
-	if len(settle) != len(taskrunner.TaskID{}) {
+	if len(accept) != len(taskrunner.TaskID{}) {
 		return nil, nil
 	}
 
@@ -234,9 +234,9 @@ func (t *Tasks) RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.C
 	// settled in time is settled all the same, and its receipt is read by
 	// its task afterwards.
 	log := t.log.With(zap.Stringer("cause", add))
-	waitCtx, cancel := context.WithTimeout(ctx, settleWait)
+	waitCtx, cancel := context.WithTimeout(ctx, acceptWait)
 	defer cancel()
-	outcome, err := t.runner.Wait(waitCtx, taskqueue.Stripe, taskrunner.TaskID(settle))
+	outcome, err := t.runner.Wait(waitCtx, taskqueue.Stripe, taskrunner.TaskID(accept))
 	if err != nil {
 		log.Warn("stripe was not settled while its last put was concluded", zap.Error(err))
 		return nil, nil
@@ -253,7 +253,7 @@ func (t *Tasks) RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.C
 }
 
 // recordPuts is the [ActionPut] handler. Its subject is the stripe's
-// /stripe/add task link, and its result is the ID of the [ActionSettle] task
+// /stripe/add task link, and its result is the ID of the [ActionAccept] task
 // it submitted, if it did.
 func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
 	var args PutArgs
@@ -328,15 +328,15 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 	// Every put is concluded. Settling is submitted each time a conclusion
 	// finds the stripe so, which is how a client has a stripe settled again
 	// after its attempts ran out.
-	var settleArgs bytes.Buffer
-	if err := (&SettleArgs{}).MarshalCBOR(&settleArgs); err != nil {
-		return nil, fmt.Errorf("encoding settle arguments: %w", err)
+	var acceptArgs bytes.Buffer
+	if err := (&AcceptArgs{}).MarshalCBOR(&acceptArgs); err != nil {
+		return nil, fmt.Errorf("encoding accept arguments: %w", err)
 	}
-	settle, err := ex.Submit(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: task.Subject, Action: ActionSettle, Args: settleArgs.Bytes()})
+	accept, err := ex.Submit(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: task.Subject, Action: ActionAccept, Args: acceptArgs.Bytes()})
 	if err != nil {
-		return nil, fmt.Errorf("submitting %s: %w", ActionSettle, err)
+		return nil, fmt.Errorf("submitting %s: %w", ActionAccept, err)
 	}
-	return settle[:], nil
+	return accept[:], nil
 }
 
 // verifyPut checks that encoded is a receipt of put, signed by its issuer,

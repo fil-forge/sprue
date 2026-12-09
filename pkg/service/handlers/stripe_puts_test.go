@@ -59,7 +59,7 @@ func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 func (w *stripePutWorld) expire(t *testing.T, add stripeAddResult) {
 	t.Helper()
 	subject := taskqueue.StripeSubject(add.inv.Task().Link())
-	due, err := w.runner.Expedite(t.Context(), taskqueue.Stripe, subject, stripetask.ActionSettle)
+	due, err := w.runner.Expedite(t.Context(), taskqueue.Stripe, subject, stripetask.ActionAccept)
 	require.NoError(t, err)
 	require.Len(t, due[subject], 1, "the stripe has one deadline")
 	_, err = w.runner.Wait(t.Context(), taskqueue.Stripe, due[subject][0])
@@ -472,7 +472,7 @@ func TestStripeAccept(t *testing.T) {
 		subject := taskqueue.StripeSubject(add.inv.Task().Link())
 		var rcpt ucan.Receipt
 		require.Eventually(t, func() bool {
-			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionSettle)
+			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionAccept)
 			require.NoError(t, err)
 			rcpt, err = w.agentStore.GetReceipt(ctx, add.accInv.Task().Link())
 			return err == nil
@@ -618,7 +618,7 @@ func TestStripeAccept(t *testing.T) {
 		var stale taskrunner.TaskID
 		require.NoError(t, w.pool.QueryRow(ctx, `SELECT id FROM `+taskrunner.TasksTable("public", taskqueue.Stripe)+
 			` WHERE subject = $1 AND action = $2 AND state = 'pending' ORDER BY created ASC LIMIT 1`,
-			subject, stripetask.ActionSettle).Scan(&stale))
+			subject, stripetask.ActionAccept).Scan(&stale))
 		require.NoError(t, w.runner.ExpediteTasks(ctx, taskqueue.Stripe, stale))
 		_, err = w.runner.Wait(ctx, taskqueue.Stripe, stale)
 		require.NoError(t, err)

@@ -287,15 +287,15 @@ func (t *Tasks) storePending(
 			return nil, fmt.Errorf("storing pending stripe piece: %w", err)
 		}
 	}
-	var settleArgs bytes.Buffer
-	if err := (&SettleArgs{Expire: true, Accept: accInv.Task().Link().String()}).MarshalCBOR(&settleArgs); err != nil {
-		return nil, fmt.Errorf("encoding settle arguments: %w", err)
+	var acceptArgs bytes.Buffer
+	if err := (&AcceptArgs{Expire: true, Accept: accInv.Task().Link().String()}).MarshalCBOR(&acceptArgs); err != nil {
+		return nil, fmt.Errorf("encoding accept arguments: %w", err)
 	}
 	if _, err := ex.Submit(ctx, taskrunner.Spec{
 		Queue:     taskqueue.Stripe,
 		Subject:   subject,
-		Action:    ActionSettle,
-		Args:      settleArgs.Bytes(),
+		Action:    ActionAccept,
+		Args:      acceptArgs.Bytes(),
 		NotBefore: &deadline,
 	}); err != nil {
 		return nil, fmt.Errorf("submitting the stripe's deadline: %w", err)
