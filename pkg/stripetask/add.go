@@ -274,7 +274,7 @@ func (t *Tasks) storePending(
 		return nil, fmt.Errorf("encoding scheme: %w", err)
 	}
 	if err := ex.Write(ctx, `
-		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline, cause, issued)
+		INSERT INTO stripe_pending (task, space, accept, scheme, size, expires_at, cause, issued)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline, cause, message); err != nil {
 		return nil, fmt.Errorf("storing pending stripe: %w", err)

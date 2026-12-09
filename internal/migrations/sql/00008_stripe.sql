@@ -7,6 +7,11 @@
 --
 -- accept is the /stripe/accept task the stripe's receipt is issued for.
 --
+-- expires_at is the stripe's deadline: when it is given up on if it is still
+-- incomplete. It is the latest expiry of its allocations' upload addresses
+-- and a grace period for accepts in flight, and is not the expiry of the
+-- /stripe/add invocation.
+--
 -- issued is the tasks issued for the stripe and the receipts of its
 -- allocations, as an encoded container: each slot's /blob/allocate with its
 -- receipt, its /http/put and its /blob/accept, and the /stripe/accept. The
@@ -34,7 +39,7 @@ CREATE TABLE stripe_pending (
     accept      TEXT        NOT NULL,
     scheme      BYTEA       NOT NULL,
     size        BIGINT      NOT NULL,
-    deadline    TIMESTAMPTZ NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
     outcome     BYTEA,
     accepting   BOOLEAN     NOT NULL DEFAULT FALSE,
     cause       BYTEA       NOT NULL,

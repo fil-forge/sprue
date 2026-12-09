@@ -38,7 +38,7 @@ func insertPending(t *testing.T, pool *pgxpool.Pool, pending stripe.Pending) {
 	var scheme bytes.Buffer
 	require.NoError(t, pending.Scheme.MarshalCBOR(&scheme))
 	_, err := pool.Exec(t.Context(), `
-		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline, cause, issued)
+		INSERT INTO stripe_pending (task, space, accept, scheme, size, expires_at, cause, issued)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`, pending.Task.String(), pending.Space.String(), pending.Accept.String(), scheme.Bytes(), int64(pending.Size), pending.Deadline, []byte{}, []byte{})
 	require.NoError(t, err)
