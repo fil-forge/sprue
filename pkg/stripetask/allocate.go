@@ -26,8 +26,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// maxCopies is the most copies a copies stripe may have, so that no stripe
-// has more slots than a Reed-Solomon stripe can.
+// maxCopies is the largest number of copies the copies scheme allows, so that
+// no stripe has more slots than a Reed-Solomon stripe can.
 const maxCopies = erasure.MaxSlots
 
 // Pieces checks the arguments of a /stripe/add and returns the piece
@@ -143,10 +143,12 @@ func allocateSlots(
 ) ([]allocatedSlot, error) {
 	slots := make([]*allocatedSlot, len(pieces))
 	var exclusions []did.DID
-	// unsupported records that a node refused the digest code, and allocated
-	// that a node took a piece. Once the nodes run out, the refusal is the
-	// answer only if no node showed it supports the code.
-	unsupported, allocated := false, false
+	// unsupported records that a node refused the digest code, allocated
+	// that a node took a piece, and other that a node failed in some other
+	// way. Once the nodes run out, the refusal is the answer only if every
+	// node that answered gave it: a node that failed otherwise may support
+	// the code.
+	unsupported, allocated, other := false, false, false
 	for {
 		var missing []int
 		var placed []did.DID
@@ -171,7 +173,7 @@ func allocateSlots(
 				}
 			}
 			rejectSlots(ctx, nodeProvider, agentStore, made, log)
-			if unsupported && !allocated && errors.Is(err, routing.ErrCandidateUnavailable) {
+			if unsupported && !allocated && !other && errors.Is(err, routing.ErrCandidateUnavailable) {
 				log.Warn("no storage node supports the digest code")
 				return nil, blobcmds.ErrUnsupportedDigestCode
 			}
@@ -200,6 +202,8 @@ func allocateSlots(
 				zap.Int("slot", i), zap.Stringer("candidate", nodes[j].ID), zap.Error(errs[j]))
 			if hasName(errs[j], blobcmds.UnsupportedDigestCodeErrorName) {
 				unsupported = true
+			} else {
+				other = true
 			}
 			slots[i] = nil
 			exclusions = append(exclusions, nodes[j].ID)

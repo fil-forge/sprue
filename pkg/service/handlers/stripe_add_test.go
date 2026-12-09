@@ -381,6 +381,19 @@ func TestStripeAdd(t *testing.T) {
 		require.Equal(t, blobcmds.UnsupportedDigestCodeErrorName, failureName(t, add.receipt))
 	})
 
+	t.Run("reports no node to spare when a node fails without refusing the digest code", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 1)
+		first := true
+		for _, node := range w.nodes {
+			// One node fails for a reason of its own, which says nothing
+			// about the digest code.
+			node.refuse, node.unsupported = first, !first
+			first = false
+		}
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		require.Equal(t, routing.CandidateUnavailableErrorName, failureName(t, add.receipt))
+	})
+
 	t.Run("reports no node to spare when one node supports the digest code and another does not", func(t *testing.T) {
 		w := newStripeWorld(t, 3, 1)
 		for _, node := range w.nodes {
