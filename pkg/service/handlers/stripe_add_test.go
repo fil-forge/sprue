@@ -395,6 +395,16 @@ func TestStripeAdd(t *testing.T) {
 			rejected++
 		}
 		require.Equal(t, 2, rejected)
+
+		// The same add is tried again when it is sent again, and is not
+		// answered with its earlier failure.
+		for _, node := range w.nodes {
+			node.refuse = false
+		}
+		again := w.send(t, add.inv)
+		require.False(t, again.receipt.Out().IsErr())
+		_, err = w.stripes.GetPending(t.Context(), add.inv.Task().Link())
+		require.NoError(t, err)
 	})
 
 	t.Run("reports a digest code no node supports", func(t *testing.T) {

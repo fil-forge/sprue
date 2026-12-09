@@ -44,7 +44,7 @@ type stripePutWorld struct {
 	blobRemove server.Route
 }
 
-// newStripePutWorld starts a node in each of enclosures enclosures.
+// newStripePutWorld starts one node in each of the given number of enclosures.
 func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
