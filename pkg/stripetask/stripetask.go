@@ -117,7 +117,7 @@ var ErrUnavailable = errors.New("stripes need the postgres storage backend")
 // PutRecorder records the concluded puts of a pending stripe.
 type PutRecorder interface {
 	// RecordPuts records what each put's receipt reports for its slot of the stripe
-	// that the /stripe/add task add allocated. The first report for a slot
+	// that the /stripe/add task named by add allocated. The first report for a slot
 	// stands, and a stripe that is no longer pending records nothing. A
 	// report is recorded only when its receipt is for the put issued for
 	// the slot and is signed by that put's issuer.

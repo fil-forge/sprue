@@ -37,7 +37,7 @@ type RemoveArgs struct {
 	Space  string `cborgen:"space"`
 	Stripe string `cborgen:"stripe"`
 	// Cause is the /stripe/remove invocation and the delegations that prove
-	// it, as an encoded container. The storage nodes are shown it.
+	// it, as an encoded container. The storage nodes are shown this container.
 	Cause []byte `cborgen:"cause"`
 }
 

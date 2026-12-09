@@ -110,8 +110,10 @@ receipt either way. The stripe is settled when it ends.
   node or the agent store cannot be reached.
 - **Runs as children:** `queue-space-stripe.hold` for the stripe's turn in its
   space, then `queue-space-node-piece.add` for each piece's turn on its node.
-- **Queues:** `queue-space-node-piece.release` for each piece a node accepted when
-  the stripe fails, and `queue-stripe.forget`.
+- **Queues:** `queue-space-node-piece.release` for every piece with a digest, when
+  the stripe fails after its nodes were asked to accept. Which nodes accepted
+  is not always known, and a node with no claim for the stripe has nothing to
+  drop. Also `queue-stripe.forget`.
 
 ### `queue-stripe.forget`
 
@@ -151,7 +153,7 @@ commit. Removing a stripe the space does not hold does nothing.
 - **Arguments (`RemoveArgs`):**
   - `space` and `stripe`, as the subject names them.
   - `cause`: the `/stripe/remove` invocation and the delegations that prove
-    it, as an encoded container. The storage nodes are shown it.
+    it, as an encoded container. The storage nodes are shown this container.
 - **Result:** none.
 - **Retries:** none.
 - **Queues:** `queue-space-node-piece.release` for each piece.
@@ -178,7 +180,8 @@ still relies on the claim: another stripe with the same piece on the node, a
 pending stripe that is being accepted, or a blob with the same bytes there.
 
 - **Submitted by:** `queue-space-stripe.remove` for a stripe that was removed,
-  and `queue-stripe.accept` for a stripe that failed after a node accepted.
+  and `queue-stripe.accept` for a stripe that failed after its nodes were
+  asked to accept.
 - **Arguments (`ReleaseArgs`):**
   - `space`, `provider` and `digest`, as the subject names them.
   - `record`: the record of the stripe that was removed. Empty for a stripe
