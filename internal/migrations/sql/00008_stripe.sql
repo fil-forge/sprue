@@ -76,6 +76,10 @@ CREATE TABLE stripe_pending_piece (
 -- which are counted before the claim is released.
 CREATE INDEX stripe_pending_piece_claim ON stripe_pending_piece (digest, provider);
 
+-- Finds the slot a concluded /http/put filled, by the allocation the put
+-- sends to.
+CREATE INDEX stripe_pending_piece_allocation ON stripe_pending_piece (allocation);
+
 -- A complete stripe a space holds. stripe is S, the link of record, which is
 -- the DAG-CBOR stripe record. cause is the /stripe/add task link.
 CREATE TABLE stripe (

@@ -27,17 +27,8 @@ func (t *Put) MarshalCBOR(w io.Writer) error {
 	}
 
 	cw := cbg.NewCborWriter(w)
-	fieldCount := 3
 
-	if t.Digest == nil {
-		fieldCount--
-	}
-
-	if t.Receipt == nil {
-		fieldCount--
-	}
-
-	if _, err := cw.Write(cbg.CborEncodeMajorType(cbg.MajMap, uint64(fieldCount))); err != nil {
+	if _, err := cw.Write([]byte{162}); err != nil {
 		return err
 	}
 
@@ -57,61 +48,30 @@ func (t *Put) MarshalCBOR(w io.Writer) error {
 		return err
 	}
 
-	// t.Digest ([]uint8) (slice)
-	if t.Digest != nil {
-
-		if len("digest") > 8192 {
-			return xerrors.Errorf("Value in field \"digest\" was too long")
-		}
-
-		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("digest"))); err != nil {
-			return err
-		}
-		if _, err := cw.WriteString(string("digest")); err != nil {
-			return err
-		}
-
-		if len(t.Digest) > 2097152 {
-			return xerrors.Errorf("Byte array in field t.Digest was too long")
-		}
-
-		if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.Digest))); err != nil {
-			return err
-		}
-
-		if _, err := cw.Write(t.Digest); err != nil {
-			return err
-		}
-
-	}
-
 	// t.Receipt ([]uint8) (slice)
-	if t.Receipt != nil {
-
-		if len("receipt") > 8192 {
-			return xerrors.Errorf("Value in field \"receipt\" was too long")
-		}
-
-		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("receipt"))); err != nil {
-			return err
-		}
-		if _, err := cw.WriteString(string("receipt")); err != nil {
-			return err
-		}
-
-		if len(t.Receipt) > 2097152 {
-			return xerrors.Errorf("Byte array in field t.Receipt was too long")
-		}
-
-		if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.Receipt))); err != nil {
-			return err
-		}
-
-		if _, err := cw.Write(t.Receipt); err != nil {
-			return err
-		}
-
+	if len("receipt") > 8192 {
+		return xerrors.Errorf("Value in field \"receipt\" was too long")
 	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("receipt"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("receipt")); err != nil {
+		return err
+	}
+
+	if len(t.Receipt) > 2097152 {
+		return xerrors.Errorf("Byte array in field t.Receipt was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.Receipt))); err != nil {
+		return err
+	}
+
+	if _, err := cw.Write(t.Receipt); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -171,29 +131,6 @@ func (t *Put) UnmarshalCBOR(r io.Reader) (err error) {
 				t.Slot = uint64(extra)
 
 			}
-			// t.Digest ([]uint8) (slice)
-		case "digest":
-
-			maj, extra, err = cr.ReadHeader()
-			if err != nil {
-				return err
-			}
-
-			if extra > 2097152 {
-				return fmt.Errorf("t.Digest: byte array too large (%d)", extra)
-			}
-			if maj != cbg.MajByteString {
-				return fmt.Errorf("expected byte array")
-			}
-
-			if extra > 0 {
-				t.Digest = make([]uint8, extra)
-			}
-
-			if _, err := io.ReadFull(cr, t.Digest); err != nil {
-				return err
-			}
-
 			// t.Receipt ([]uint8) (slice)
 		case "receipt":
 

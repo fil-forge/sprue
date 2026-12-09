@@ -19,6 +19,7 @@ import (
 	routing_policy_store "github.com/fil-forge/sprue/pkg/store/routing_policy/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storage_provider_store "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
+	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
@@ -50,7 +51,7 @@ func newHTTPPutDeps(t *testing.T, nodeProvider piriclient.Provider, logger *zap.
 		metrics_store.NewSpaceStore(),
 		metrics_store.New(),
 	)
-	ch := NewHTTPPutConcludeHandler(router, nodeProvider, agentStore, blobReg, stripetask.Unavailable{}, logger)
+	ch := NewHTTPPutConcludeHandler(router, nodeProvider, agentStore, blobReg, stripe_store.New(), stripetask.Unavailable{}, logger)
 	return &httpPutDeps{
 		ch:            ch,
 		spStore:       spStore,

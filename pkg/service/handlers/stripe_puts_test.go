@@ -49,7 +49,7 @@ func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
 	w := &stripePutWorld{stripeWorld: newStripeWorld(t, enclosures, 1)}
-	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, w.tasks, logger)
+	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, flakyAgentStore{w.agentStore, w.stripeWorld}, w.blobReg, w.stripes, w.tasks, logger)
 	w.remove = NewStripeRemoveHandler(w.tasks, logger)
 	w.blobRemove = NewBlobRemoveHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, w.replicas, w.stripes, logger)
 	return w
@@ -296,6 +296,26 @@ func TestStripeAccept(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, meta)
 		require.Equal(t, 3, w.accepts())
+	})
+
+	t.Run("finds the slot of a put without the agent store", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		w.failRead = true
+		digest := testutil.RandomMultihash(t)
+		w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+	})
+
+	t.Run("drops a put for a stripe that is no longer pending", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		w.expire(t, add)
+
+		// The piece is not accepted as a blob of the space either.
+		meta, err := w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 0, testutil.RandomMultihash(t))})
+		require.NoError(t, err)
+		require.Nil(t, meta)
+		require.Zero(t, w.accepts())
 	})
 
 	t.Run("keeps the first report for a slot", func(t *testing.T) {

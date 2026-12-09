@@ -169,6 +169,46 @@ func queryPieces(ctx context.Context, q querier, query string, args ...any) ([]s
 	return pieces, nil
 }
 
+func (s *Store) PendingSlots(ctx context.Context, allocations []cid.Cid) (map[cid.Cid]stripe.Slot, error) {
+	if len(allocations) == 0 {
+		return nil, nil
+	}
+	links := make([]string, len(allocations))
+	for i, link := range allocations {
+		links[i] = link.String()
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT p.allocation, p.task, p.slot
+		FROM stripe_pending_piece p JOIN stripe_pending s ON s.task = p.task
+		WHERE p.allocation = ANY($1) AND s.settled_at IS NULL
+	`, links)
+	if err != nil {
+		return nil, fmt.Errorf("finding pending stripe slots: %w", err)
+	}
+	defer rows.Close()
+	slots := map[cid.Cid]stripe.Slot{}
+	for rows.Next() {
+		var allocation, task string
+		var slot int64
+		if err := rows.Scan(&allocation, &task, &slot); err != nil {
+			return nil, fmt.Errorf("scanning pending stripe slot: %w", err)
+		}
+		link, err := cid.Decode(allocation)
+		if err != nil {
+			return nil, fmt.Errorf("parsing allocation task: %w", err)
+		}
+		add, err := cid.Decode(task)
+		if err != nil {
+			return nil, fmt.Errorf("parsing add task: %w", err)
+		}
+		slots[link] = stripe.Slot{Task: add, Slot: uint64(slot)}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating pending stripe slots: %w", err)
+	}
+	return slots, nil
+}
+
 func (s *Store) HoldsPiece(ctx context.Context, space did.DID, provider did.DID, digest multihash.Multihash) (bool, error) {
 	var held bool
 	err := s.pool.QueryRow(ctx, `

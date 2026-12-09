@@ -12,6 +12,7 @@ import (
 
 	"time"
 
+	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/digestutil"
 	"github.com/fil-forge/libforge/identity"
@@ -29,6 +30,7 @@ import (
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/fil-forge/ucantone/validator"
 	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 )
 
@@ -114,7 +116,7 @@ var ErrUnavailable = errors.New("stripes need the postgres storage backend")
 
 // PutRecorder records the concluded puts of a pending stripe.
 type PutRecorder interface {
-	// RecordPuts records what each put reported for its slot of the stripe
+	// RecordPuts records what each put's receipt reports for its slot of the stripe
 	// that the /stripe/add task add allocated. The first report for a slot
 	// stands, and a stripe that is no longer pending records nothing. A
 	// report is recorded only when its receipt is for the put issued for
@@ -287,12 +289,22 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 		}
 		// A report that is not for the put issued for the slot leaves the
 		// slot open.
-		if err := verifyPut(ctx, issued.slots[put.Slot].put, put.Receipt); err != nil {
+		slot := issued.slots[put.Slot]
+		rcpt, err := verifyPut(ctx, slot.put, put.Receipt)
+		if err != nil {
 			log.Warn("dropping an unverified report of a stripe put", zap.Uint64("slot", put.Slot), zap.Error(err))
 			continue
 		}
 		reported[put.Slot] = true
-		if put.Digest == nil {
+		// A put that failed, or that reports no digest of the stripe's hash
+		// function, fails its slot, so the stripe can be given up on.
+		var digest multihash.Multihash
+		if rcpt.Out().IsErr() {
+			log.Warn("put of a stripe piece failed", zap.Uint64("slot", put.Slot))
+		} else if digest, err = putDigest(rcpt, slot.blob.DigestCode()); err != nil {
+			log.Warn("put of a stripe piece reports no usable digest", zap.Uint64("slot", put.Slot), zap.Error(err))
+		}
+		if digest == nil {
 			err = ex.Write(ctx, `
 				UPDATE stripe_pending_piece SET failed = TRUE, put = $3
 				WHERE task = $1 AND slot = $2 AND digest IS NULL AND NOT failed
@@ -301,7 +313,7 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 			err = ex.Write(ctx, `
 				UPDATE stripe_pending_piece SET digest = $3, put = $4
 				WHERE task = $1 AND slot = $2 AND digest IS NULL AND NOT failed
-			`, task.Subject, int64(put.Slot), digestutil.Format(put.Digest), put.Receipt)
+			`, task.Subject, int64(put.Slot), digestutil.Format(digest), put.Receipt)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("recording put of slot %d: %w", put.Slot, err)
@@ -327,28 +339,50 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 	return settle[:], nil
 }
 
-// verifyPut checks that encoded is a receipt of put, signed by its issuer.
-func verifyPut(ctx context.Context, put ucan.Invocation, encoded []byte) error {
+// verifyPut checks that encoded is a receipt of put, signed by its issuer,
+// and returns it.
+func verifyPut(ctx context.Context, put ucan.Invocation, encoded []byte) (ucan.Receipt, error) {
 	rcpt, err := receipt.Decode(encoded)
 	if err != nil {
-		return fmt.Errorf("decoding receipt: %w", err)
+		return nil, fmt.Errorf("decoding receipt: %w", err)
 	}
 	if rcpt.Ran() != put.Task().Link() {
-		return fmt.Errorf("receipt is for task %s, the slot's put is %s", rcpt.Ran(), put.Task().Link())
+		return nil, fmt.Errorf("receipt is for task %s, the slot's put is %s", rcpt.Ran(), put.Task().Link())
 	}
 	if rcpt.Issuer() != put.Issuer() {
-		return fmt.Errorf("receipt is issued by %s, the put by %s", rcpt.Issuer(), put.Issuer())
+		return nil, fmt.Errorf("receipt is issued by %s, the put by %s", rcpt.Issuer(), put.Issuer())
 	}
 	// A receipt is an /ucan/assert/receipt invocation on the wire; verify its
 	// signature as one.
 	rcptInv, err := invocation.Decode(encoded)
 	if err != nil {
-		return fmt.Errorf("decoding receipt: %w", err)
+		return nil, fmt.Errorf("decoding receipt: %w", err)
 	}
 	if err := validator.ValidateToken(ctx, rcptInv); err != nil {
-		return fmt.Errorf("verifying receipt: %w", err)
+		return nil, fmt.Errorf("verifying receipt: %w", err)
 	}
-	return nil
+	return rcpt, nil
+}
+
+// putDigest returns the digest a put receipt reports, checking it is a digest
+// of the hash function code.
+func putDigest(rcpt ucan.Receipt, code uint64) (multihash.Multihash, error) {
+	out, _ := rcpt.Out().Unpack()
+	var putOK httpcmds.PutOK
+	if err := putOK.UnmarshalCBOR(bytes.NewReader(out)); err != nil {
+		return nil, fmt.Errorf("decoding put result: %w", err)
+	}
+	if putOK.Blob == nil {
+		return nil, errors.New("put result reports no digest")
+	}
+	decoded, err := multihash.Decode(putOK.Blob.Digest)
+	if err != nil {
+		return nil, fmt.Errorf("decoding reported digest: %w", err)
+	}
+	if decoded.Code != code {
+		return nil, fmt.Errorf("reported digest has code 0x%x, the stripe names 0x%x", decoded.Code, code)
+	}
+	return putOK.Blob.Digest, nil
 }
 
 // Unavailable stands in for the stripe tasks on a storage backend without

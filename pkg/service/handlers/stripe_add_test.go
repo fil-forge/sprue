@@ -76,6 +76,8 @@ type stripeWorld struct {
 	// failWrite, when set, fails the write of an agent message it returns
 	// true for.
 	failWrite func(msg ucan.Container) bool
+	// failRead makes the agent store fail every lookup of invocations.
+	failRead bool
 	// replaced holds, by task, the one message the agent index finds for the
 	// task once a later write has replaced its entry, as the index on
 	// Postgres does.
@@ -94,6 +96,13 @@ func (s flakyAgentStore) Write(ctx context.Context, msg ucan.Container, index []
 		return fmt.Errorf("agent store is down")
 	}
 	return s.Store.Write(ctx, msg, index)
+}
+
+func (s flakyAgentStore) GetInvocations(ctx context.Context, tasks []cid.Cid) (map[cid.Cid]ucan.Invocation, error) {
+	if s.w.failRead {
+		return nil, fmt.Errorf("agent store is down")
+	}
+	return s.Store.GetInvocations(ctx, tasks)
 }
 
 func (s flakyAgentStore) List(ctx context.Context, task cid.Cid, options ...agent.ListOption) (store.Page[ucan.Container], error) {

@@ -24,6 +24,10 @@ func (*Store) GetPending(context.Context, cid.Cid) (stripe.Pending, error) {
 	return stripe.Pending{}, stripe.ErrPendingNotFound
 }
 
+func (*Store) PendingSlots(context.Context, []cid.Cid) (map[cid.Cid]stripe.Slot, error) {
+	return nil, nil
+}
+
 func (*Store) Get(context.Context, did.DID, cid.Cid) (stripe.Stripe, error) {
 	return stripe.Stripe{}, stripe.ErrStripeNotFound
 }
