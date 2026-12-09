@@ -99,6 +99,16 @@ var settleRetry = taskrunner.RetryPolicy{
 	Jitter:     0.2,
 }
 
+// forgetRetry is tried when the settled stripe cannot be deleted, so that a
+// passing fault does not leave its record behind for good.
+var forgetRetry = taskrunner.RetryPolicy{
+	First:      time.Minute,
+	Max:        time.Hour,
+	Multiplier: 2,
+	Attempts:   12,
+	Jitter:     0.2,
+}
+
 // ErrUnavailable is returned when the storage backend has no task queues.
 var ErrUnavailable = errors.New("stripes need the postgres storage backend")
 
@@ -158,7 +168,7 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	if err := runner.Handle(taskqueue.Stripe, ActionSettle, t.settle, taskrunner.WithRetry(settleRetry)); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionSettle, err)
 	}
-	if err := runner.Handle(taskqueue.Stripe, ActionForget, forget); err != nil {
+	if err := runner.Handle(taskqueue.Stripe, ActionForget, forget, taskrunner.WithRetry(forgetRetry)); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionForget, err)
 	}
 	if err := runner.Handle(taskqueue.SpaceStripe, ActionHold, hold); err != nil {

@@ -22,8 +22,9 @@ type SettleArgs struct {
 	// is given up on.
 	Expire bool `cborgen:"expire"`
 	// Accept is the link of the /stripe/accept task of the stripe the
-	// deadline was set for. A /stripe/add that is allocated again after its
-	// stripe was forgotten has another, and this deadline is not its own.
+	// deadline was set for, which every deadline names. A /stripe/add that
+	// is allocated again after its stripe was forgotten has another, and
+	// this deadline is not its own.
 	Accept string `cborgen:"accept,omitempty"`
 }
 

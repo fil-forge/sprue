@@ -319,7 +319,7 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	}
 	// The deadline of a stripe that was forgotten is not the deadline of the
 	// stripe its /stripe/add was allocated again for.
-	if args.Accept != "" && args.Accept != pending.accept.String() {
+	if args.Expire && args.Accept != pending.accept.String() {
 		return nil, nil
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
