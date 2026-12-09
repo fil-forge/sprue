@@ -310,20 +310,21 @@ func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if pending == nil {
 		return nil, nil
 	}
-	if pending.settled {
-		return pending.outcome, nil
-	}
-	if pending.outcome != nil {
-		return t.publish(ctx, ex, task.Subject, pending, pending.outcome)
-	}
 	var args AcceptArgs
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding accept arguments: %w", err))
 	}
 	// A task queued for a stripe that was forgotten is not for the stripe
-	// its /stripe/add was allocated again for.
+	// its /stripe/add was allocated again for, whatever has become of that
+	// one.
 	if args.Accept != pending.accept.String() {
 		return nil, nil
+	}
+	if pending.settled {
+		return pending.outcome, nil
+	}
+	if pending.outcome != nil {
+		return t.publish(ctx, ex, task.Subject, pending, pending.outcome)
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
 	complete := true

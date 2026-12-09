@@ -628,11 +628,12 @@ func TestStripeAccept(t *testing.T) {
 
 		// Nor is a task queued to accept or to forget the first stripe one
 		// for the new stripe, which settles and is kept.
-		run := func(action string, args interface{ MarshalCBOR(io.Writer) error }) {
+		run := func(action string, args interface{ MarshalCBOR(io.Writer) error }) []byte {
 			var buf bytes.Buffer
 			require.NoError(t, args.MarshalCBOR(&buf))
-			_, err := w.runner.Run(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: subject, Action: action, Args: buf.Bytes()})
+			out, err := w.runner.Run(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: subject, Action: action, Args: buf.Bytes()})
 			require.NoError(t, err)
+			return out
 		}
 		old := first.accInv.Task().Link().String()
 		run(stripetask.ActionAccept, &stripetask.AcceptArgs{Expire: true, Accept: old})
@@ -640,6 +641,9 @@ func TestStripeAccept(t *testing.T) {
 		require.NoError(t, err, "the new stripe is still pending")
 
 		w.accepted(t, again, w.putAll(t, again, []multihash.Multihash{digest, digest, digest}))
+		require.Empty(t, run(stripetask.ActionAccept, &stripetask.AcceptArgs{Accept: old}),
+			"a task for the first stripe is not answered with the new stripe's outcome")
+		require.NotEmpty(t, run(stripetask.ActionAccept, &stripetask.AcceptArgs{Accept: again.accInv.Task().Link().String()}))
 		run(stripetask.ActionForget, &stripetask.ForgetArgs{Accept: old})
 		var kept int
 		require.NoError(t, w.pool.QueryRow(ctx, `SELECT count(*) FROM stripe_pending WHERE task = $1`, subject).Scan(&kept))
