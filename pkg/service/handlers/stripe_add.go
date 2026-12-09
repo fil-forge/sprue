@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"fmt"
+	"time"
 
 	accesscmds "github.com/fil-forge/libforge/commands/access"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
@@ -53,6 +54,12 @@ func NewStripeAddHandler(provisioningSvc *provisioning.Service, allocator stripe
 			if len(req.Invocation().Nonce()) == 0 {
 				return res.SetFailure(errors.New(stripecmds.MissingNonceErrorName,
 					"a %s must carry a nonce", stripecmds.Add.Command))
+			}
+
+			// The invocation can be delivered again until it expires, and
+			// the stripe's rows are kept that long to answer it.
+			if err := stripetask.CheckAddExpiry(req.Invocation().Expiration(), time.Now()); err != nil {
+				return res.SetFailure(err)
 			}
 
 			if _, _, err := stripetask.Pieces(args); err != nil {

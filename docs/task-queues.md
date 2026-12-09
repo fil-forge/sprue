@@ -118,7 +118,7 @@ Deletes the rows of a settled stripe.
 - **Arguments:** none.
 - **Result:** none.
 - **Timing:** runs at the later of two times: when the `/stripe/add` expires
-  (24 hours after the stripe settled at most), and when the stripe's upload
+  (an add is refused unless it expires within an hour), and when the stripe's upload
   addresses stop taking bytes.
 - **Retries:** 12 attempts, from a minute up to an hour apart.
 

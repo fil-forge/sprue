@@ -475,9 +475,8 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 
 // forgetAt is when a stripe settled at now is no longer kept. Two things
 // need its row until then. The /stripe/add can be delivered again until it
-// expires, for which the row is kept [SettledRetention] at most. And a put
-// can be concluded for as long as an upload address takes bytes, and is known
-// for a stripe's put by the row.
+// expires. And a put can be concluded for as long as an upload address takes
+// bytes, and is known for a stripe's put by the row.
 func forgetAt(pending *pendingStripe, now time.Time) time.Time {
 	at := replayableUntil(pending, now)
 	if pending.expires.After(at) {
@@ -487,9 +486,11 @@ func forgetAt(pending *pendingStripe, now time.Time) time.Time {
 }
 
 // replayableUntil is when the /stripe/add of a stripe settled at now can no
-// longer be answered again from its row.
+// longer be answered again from its row: when it expires. An add is refused
+// unless it expires within [MaxAddValidity], which is the answer for a row
+// whose add cannot be read.
 func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
-	latest := now.Add(SettledRetention)
+	latest := now.Add(MaxAddValidity + AddValiditySkew)
 	added, err := container.Decode(pending.cause)
 	if err != nil {
 		return latest

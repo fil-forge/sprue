@@ -407,6 +407,25 @@ func TestStripeAdd(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("refuses an add that does not expire, or not soon enough", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 1)
+		args := &stripecmds.AddArguments{Scheme: stripecmds.Copies(3), Size: 1024, DigestCode: multihash.SHA2_256}
+		for name, opt := range map[string]invocation.Option{
+			"no expiry": invocation.WithNoExpiration(),
+			"a day":     invocation.WithExpiration(ucan.UnixTimestamp(time.Now().Add(24 * time.Hour).Unix())),
+		} {
+			add := w.send(t, w.invoke(t, w.space.DID(), args, opt))
+			require.Equal(t, stripetask.InvalidExpirationErrorName, failureName(t, add.receipt), name)
+		}
+		for _, node := range w.nodes {
+			require.Empty(t, node.Allocates(), "nothing is allocated for an add that is refused")
+		}
+
+		add := w.send(t, w.invoke(t, w.space.DID(), args,
+			invocation.WithExpiration(ucan.UnixTimestamp(time.Now().Add(stripetask.MaxAddValidity).Unix()))))
+		require.False(t, add.receipt.Out().IsErr())
+	})
+
 	t.Run("reports a digest code no node supports", func(t *testing.T) {
 		w := newStripeWorld(t, 3, 1)
 		for _, node := range w.nodes {

@@ -16,6 +16,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/fil-forge/ucantone/did"
+	ucanerrors "github.com/fil-forge/ucantone/errors"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/invocation"
@@ -32,11 +33,32 @@ const (
 	allocateWait = time.Minute
 	// cancelTimeout is how long cancelling an abandoned add may take.
 	cancelTimeout = 5 * time.Second
-	// SettledRetention is the longest a settled stripe is kept to answer its
-	// /stripe/add delivered again. It is kept until that invocation expires,
-	// when this is sooner.
-	SettledRetention = 24 * time.Hour
+	// MaxAddValidity is the longest a /stripe/add may be valid for, counted
+	// from when it is received. The invocation can be delivered again until
+	// it expires, and a settled stripe is kept that long to answer it, so
+	// this bounds how long a stripe's rows wait on its add.
+	MaxAddValidity = time.Hour
+	// AddValiditySkew is how far ahead of this service's clock an issuer's
+	// may run.
+	AddValiditySkew = time.Minute
 )
+
+// InvalidExpirationErrorName names the failure of a /stripe/add that does
+// not expire, or that expires more than [MaxAddValidity] ahead.
+const InvalidExpirationErrorName = "InvalidExpiration"
+
+// CheckAddExpiry reports whether a /stripe/add that expires at exp, received
+// at now, is valid for no longer than it may be. It returns a named failure
+// when it is not.
+func CheckAddExpiry(exp *ucan.UnixTimestamp, now time.Time) error {
+	if exp == nil {
+		return ucanerrors.New(InvalidExpirationErrorName, "a %s must expire", stripecmds.Add.Command)
+	}
+	if time.Unix(int64(*exp), 0).After(now.Add(MaxAddValidity + AddValiditySkew)) {
+		return ucanerrors.New(InvalidExpirationErrorName, "a %s must expire within %s", stripecmds.Add.Command, MaxAddValidity)
+	}
+	return nil
+}
 
 // allocateFailures are the reasons a stripe cannot be allocated that a
 // /stripe/add answers by name.
@@ -67,8 +89,7 @@ type Allocator interface {
 	// add asks for on a storage node chosen by the placement rule, and
 	// stores the stripe as pending with its deadline. A /stripe/add
 	// delivered more than once is allocated once, for as long as the stripe
-	// is pending and, once it is settled, until the invocation expires or
-	// [SettledRetention] has passed.
+	// is pending and, once it is settled, until the invocation expires.
 	//
 	// A stripe that cannot be placed fails with the error that says why:
 	// [routing.ErrNoRoutingPolicy], [routing.ErrInsufficientFailureDomains],
