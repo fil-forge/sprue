@@ -311,6 +311,38 @@ func TestStripeAccept(t *testing.T) {
 		require.False(t, pending.Pieces[0].Failed)
 	})
 
+	t.Run("drops a report that is not for the put issued for the slot", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		// A put of the caller's own, sending to the slot's allocation.
+		stranger := testutil.RandomIssuer(t)
+		forged := testutil.Must(httpcmds.Put.Invoke(stranger, stranger.DID(), &httpcmds.PutArguments{
+			Body:        add.slots[0].putArgs.Body,
+			Destination: add.slots[0].putArgs.Destination,
+		}))(t)
+		forgedRcpt := testutil.Must(receipt.IssueErr(stranger, forged.Task().Link(),
+			datamodel.Map{"name": "PutFailed", "message": "the upload failed"}))(t)
+
+		// The issued put, with a receipt signed by another key.
+		unsigned := testutil.Must(receipt.IssueErr(stranger, add.slots[1].putInv.Task().Link(),
+			datamodel.Map{"name": "PutFailed", "message": "the upload failed"}))(t)
+
+		meta, err := w.conclude.Handler(ctx, []Conclusion{
+			{Invocation: forged, Receipt: forgedRcpt},
+			{Invocation: add.slots[1].putInv, Receipt: unsigned},
+		})
+		require.NoError(t, err)
+		require.Nil(t, meta)
+		pending, err := w.stripes.GetPending(ctx, add.inv.Task().Link())
+		require.NoError(t, err)
+		for _, piece := range pending.Pieces {
+			require.False(t, piece.Failed, "a dropped report fails no slot")
+			require.Nil(t, piece.Digest)
+		}
+
+		w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{testutil.RandomMultihash(t), testutil.RandomMultihash(t), testutil.RandomMultihash(t)}))
+	})
+
 	t.Run("fails with PutFailed when a put failed or reports no usable digest", func(t *testing.T) {
 		wrongCode := testutil.Must(multihash.Sum([]byte("data"), multihash.SHA2_512, -1))(t)
 		for _, bad := range []multihash.Multihash{nil, wrongCode} {
