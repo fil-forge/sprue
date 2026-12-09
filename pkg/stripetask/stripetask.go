@@ -26,7 +26,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
-	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/fil-forge/ucantone/validator"
 	"github.com/ipfs/go-cid"
@@ -352,13 +351,7 @@ func verifyPut(ctx context.Context, put ucan.Invocation, encoded []byte) (ucan.R
 	if rcpt.Issuer() != put.Issuer() {
 		return nil, fmt.Errorf("receipt is issued by %s, the put by %s", rcpt.Issuer(), put.Issuer())
 	}
-	// A receipt is an /ucan/assert/receipt invocation on the wire; verify its
-	// signature as one.
-	rcptInv, err := invocation.Decode(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("decoding receipt: %w", err)
-	}
-	if err := validator.ValidateToken(ctx, rcptInv); err != nil {
+	if err := validator.ValidateReceipt(ctx, rcpt); err != nil {
 		return nil, fmt.Errorf("verifying receipt: %w", err)
 	}
 	return rcpt, nil

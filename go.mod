@@ -11,7 +11,7 @@ require (
 	github.com/docker/docker v28.5.2+incompatible
 	github.com/exaring/otelpgx v0.13.0
 	github.com/fil-forge/libforge v0.0.0-20261209173027-9392a595fc60
-	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
+	github.com/fil-forge/ucantone v0.0.0-20261209183909-6c6fa904d463
 	github.com/google/uuid v1.6.0
 	github.com/ipfs/go-cid v0.6.2
 	github.com/jackc/pgx/v5 v5.13.0

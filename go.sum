@@ -98,8 +98,8 @@ github.com/felixge/httpsnoop v1.1.0 h1:3YtUj32ZZkqZtt3sZZsClsymw/QDuVfpNhoA31zeO
 github.com/felixge/httpsnoop v1.1.0/go.mod h1:Zqxgdd+1Rkcz8euOqdr7lqgCRJztwr5hp9vDSi5UZCE=
 github.com/fil-forge/libforge v0.0.0-20261209173027-9392a595fc60 h1:I8YtLXyLbVwITRXSNVpYSMkCcs6s7zETATITjDHdqVc=
 github.com/fil-forge/libforge v0.0.0-20261209173027-9392a595fc60/go.mod h1:FGk2jmpwcLrNrwcBS5A2NocvvXwHYGl4NV3G7P9moIA=
-github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66 h1:bjARwsoQ+D3xANVSIbCSQSUvb5ZR4GdGV8dRXnoD/cs=
-github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66/go.mod h1:PJe9Lcv+QWawlM29ItA9y5JzFIs37gZ3jODxYKXbQkM=
+github.com/fil-forge/ucantone v0.0.0-20261209183909-6c6fa904d463 h1:eyaXsmCi3iyMgJ6GT7Jsk/pGbY2+jZXDi9v4u8J9H9c=
+github.com/fil-forge/ucantone v0.0.0-20261209183909-6c6fa904d463/go.mod h1:ca96XNBG01yjDYRevJDVpowtRt6gQ+rwHYCVEDVBQYs=
 github.com/filecoin-project/go-data-segment v0.0.1 h1:1wmDxOG4ubWQm3ZC1XI5nCon5qgSq7Ra3Rb6Dbu10Gs=
 github.com/filecoin-project/go-data-segment v0.0.1/go.mod h1:H0/NKbsRxmRFBcLibmABv+yFNHdmtl5AyplYLnb0Zv4=
 github.com/filecoin-project/go-fil-commcid v0.3.1 h1:4EfxpHSlvtkOqa9weG2Yt5kxFmPib2xU7Uc9Lbqk7fs=
