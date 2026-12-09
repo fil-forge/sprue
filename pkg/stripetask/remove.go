@@ -153,31 +153,32 @@ func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunne
 	log := t.log.With(zap.Stringer("space", space), zap.Stringer("provider", provider),
 		zap.String("digest", digestutil.Format(args.Digest)))
 
-	var pieces int
+	var relied bool
 	if err := ex.DB().QueryRow(ctx, `
-		SELECT count(*) FROM stripe_piece WHERE space = $1 AND provider = $2 AND digest = $3
-	`, args.Space, args.Provider, digestutil.Format(args.Digest)).Scan(&pieces); err != nil {
-		return nil, fmt.Errorf("counting the pieces that rely on the claim: %w", err)
+		SELECT EXISTS (SELECT 1 FROM stripe_piece WHERE space = $1 AND provider = $2 AND digest = $3)
+	`, args.Space, args.Provider, digestutil.Format(args.Digest)).Scan(&relied); err != nil {
+		return nil, fmt.Errorf("looking for a piece that relies on the claim: %w", err)
 	}
-	if pieces > 0 {
+	if relied {
 		log.Debug("another stripe relies on the claim, not releasing")
 		return nil, nil
 	}
 	// A stripe whose nodes are being asked to accept may rely on the claim
 	// before it has a piece listed. Once its outcome is decided it has its
 	// pieces, or releases of its own.
-	var accepting int
 	if err := ex.DB().QueryRow(ctx, `
-		SELECT count(*) FROM stripe_pending_piece p JOIN stripe_pending s ON s.task = p.task
-		WHERE s.space = $1 AND s.accepting AND s.outcome IS NULL AND p.provider = $2 AND p.digest = $3
-	`, args.Space, args.Provider, digestutil.Format(args.Digest)).Scan(&accepting); err != nil {
-		return nil, fmt.Errorf("counting the pieces being accepted that rely on the claim: %w", err)
+		SELECT EXISTS (
+			SELECT 1 FROM stripe_pending_piece p JOIN stripe_pending s ON s.task = p.task
+			WHERE s.space = $1 AND s.accepting AND s.outcome IS NULL AND p.provider = $2 AND p.digest = $3
+		)
+	`, args.Space, args.Provider, digestutil.Format(args.Digest)).Scan(&relied); err != nil {
+		return nil, fmt.Errorf("looking for a piece being accepted that relies on the claim: %w", err)
 	}
-	if accepting > 0 {
+	if relied {
 		log.Debug("a stripe being accepted relies on the claim, not releasing")
 		return nil, nil
 	}
-	relied, err := t.blobReliesOn(ctx, space, provider, args.Digest)
+	relied, err = t.blobReliesOn(ctx, space, provider, args.Digest)
 	if err != nil {
 		return nil, err
 	}
