@@ -124,12 +124,12 @@ func (w *stripePutWorld) releasesDone(t *testing.T, digest multihash.Multihash) 
 	t.Helper()
 	var subjects []string
 	for node := range w.nodes {
-		subjects = append(subjects, taskqueue.SpacePieceSubject(w.space.DID(), node, digest))
+		subjects = append(subjects, taskqueue.SpaceNodePieceSubject(w.space.DID(), node, digest))
 	}
-	pending, err := w.runner.Pending(t.Context(), taskqueue.SpacePiece, subjects)
+	pending, err := w.runner.Pending(t.Context(), taskqueue.SpaceNodePiece, subjects)
 	require.NoError(t, err)
 	for _, ids := range pending {
-		_, err := w.runner.WaitAll(t.Context(), taskqueue.SpacePiece, ids...)
+		_, err := w.runner.WaitAll(t.Context(), taskqueue.SpaceNodePiece, ids...)
 		require.NoError(t, err)
 	}
 }

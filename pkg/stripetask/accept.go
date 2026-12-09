@@ -435,8 +435,8 @@ func (t *Tasks) releaseAccepted(ctx context.Context, ex *taskrunner.Exec, pendin
 			return fmt.Errorf("encoding release arguments: %w", err)
 		}
 		specs = append(specs, taskrunner.Spec{
-			Queue:   taskqueue.SpacePiece,
-			Subject: taskqueue.SpacePieceSubject(pending.space, piece.provider, piece.digest),
+			Queue:   taskqueue.SpaceNodePiece,
+			Subject: taskqueue.SpaceNodePieceSubject(pending.space, piece.provider, piece.digest),
 			Action:  ActionRelease,
 			Args:    args.Bytes(),
 		})
@@ -607,11 +607,11 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 		if err := (&PieceArgs{Space: pending.space.String(), Provider: piece.provider.String(), Digest: piece.digest}).MarshalCBOR(&args); err != nil {
 			return nil, broken("encoding piece arguments: %w", err)
 		}
-		turns[taskqueue.SpacePieceSubject(pending.space, piece.provider, piece.digest)] = args.Bytes()
+		turns[taskqueue.SpaceNodePieceSubject(pending.space, piece.provider, piece.digest)] = args.Bytes()
 	}
 	for _, subject := range slices.Sorted(maps.Keys(turns)) {
 		if _, err := ex.Run(ctx, taskrunner.Spec{
-			Queue:   taskqueue.SpacePiece,
+			Queue:   taskqueue.SpaceNodePiece,
 			Subject: subject,
 			Action:  ActionAdd,
 			Args:    turns[subject],

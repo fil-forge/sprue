@@ -63,13 +63,13 @@ const (
 	ActionRemove = "remove"
 	// ActionAdd takes a piece's turn on its storage node in its space for
 	// the task that runs it, which is about to have the node accept the
-	// piece. It runs on [taskqueue.SpacePiece], only as the child of another
+	// piece. It runs on [taskqueue.SpaceNodePiece], only as the child of another
 	// task, so the piece is never accepted while its claim is being
 	// released, and waits behind a release that is being tried again.
 	ActionAdd = "add"
 	// ActionRelease asks a storage node to release a space's claim on a
 	// piece of a stripe that was removed, unless something else in the space
-	// still relies on the claim. It runs on [taskqueue.SpacePiece].
+	// still relies on the claim. It runs on [taskqueue.SpaceNodePiece].
 	ActionRelease = "release"
 )
 
@@ -179,11 +179,11 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	if err := runner.Handle(taskqueue.SpaceStripe, ActionRemove, remove); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionRemove, err)
 	}
-	if err := runner.Handle(taskqueue.SpacePiece, ActionAdd, addPiece); err != nil {
-		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpacePiece, ActionAdd, err)
+	if err := runner.Handle(taskqueue.SpaceNodePiece, ActionAdd, addPiece); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceNodePiece, ActionAdd, err)
 	}
-	if err := runner.Handle(taskqueue.SpacePiece, ActionRelease, t.release, taskrunner.WithRetry(releaseRetry)); err != nil {
-		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpacePiece, ActionRelease, err)
+	if err := runner.Handle(taskqueue.SpaceNodePiece, ActionRelease, t.release, taskrunner.WithRetry(releaseRetry)); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceNodePiece, ActionRelease, err)
 	}
 	return t, nil
 }

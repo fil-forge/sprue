@@ -80,8 +80,8 @@ func remove(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]b
 			return nil, fmt.Errorf("encoding release arguments: %w", err)
 		}
 		specs = append(specs, taskrunner.Spec{
-			Queue:   taskqueue.SpacePiece,
-			Subject: taskqueue.SpacePieceSubject(space, provider, digest),
+			Queue:   taskqueue.SpaceNodePiece,
+			Subject: taskqueue.SpaceNodePieceSubject(space, provider, digest),
 			Action:  ActionRelease,
 			Args:    release.Bytes(),
 		})
