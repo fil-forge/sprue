@@ -1,6 +1,7 @@
 package stripetask
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -56,4 +57,7 @@ func TestCheckAddExpiry(t *testing.T) {
 	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(nil, now)))
 	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(at(MaxAddValidity+AddValiditySkew+2*time.Second), now)))
 	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(at(24*time.Hour), now)))
+	// The latest time there is, which a time.Time cannot hold.
+	never := ucan.UnixTimestamp(math.MaxInt64)
+	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(&never, now)))
 }

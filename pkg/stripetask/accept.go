@@ -504,10 +504,8 @@ func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
 		if inv.Command() != stripecmds.Add.Command {
 			continue
 		}
-		if exp := inv.Expiration(); exp != nil {
-			if expires := time.Unix(int64(*exp), 0); expires.Before(latest) {
-				return expires
-			}
+		if exp := inv.Expiration(); exp != nil && int64(*exp) < latest.Unix() {
+			return time.Unix(int64(*exp), 0)
 		}
 	}
 	return latest

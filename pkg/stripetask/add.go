@@ -50,7 +50,9 @@ func CheckAddExpiry(exp *ucan.UnixTimestamp, now time.Time) error {
 	if exp == nil {
 		return ucanerrors.New(stripecmds.InvalidExpirationErrorName, "a %s must expire", stripecmds.Add.Command)
 	}
-	if time.Unix(int64(*exp), 0).After(now.Add(MaxAddValidity + AddValiditySkew)) {
+	// The seconds are compared as they are: a time far enough ahead does not
+	// fit a time.Time.
+	if int64(*exp) > now.Add(MaxAddValidity+AddValiditySkew).Unix() {
 		return ucanerrors.New(stripecmds.InvalidExpirationErrorName, "a %s must expire within %s", stripecmds.Add.Command, MaxAddValidity)
 	}
 	return nil
