@@ -52,6 +52,7 @@ Sprue is the upload coordination service for Storacha local development. It rout
 - Durable work runs on the libforge task runner (`libforge/taskrunner`), wired in `internal/fx/store/postgres/provider.go`. Read its README before writing a handler: writes go through the task, and handlers must be idempotent.
 - `pkg/taskqueue` names the queues and their subjects. The runner creates each queue's tables at startup, after the goose migrations, and `skip_migrations` skips that too.
 - The runner needs Postgres. The memory backend has none, so anything built on a queue is unavailable there.
+- [`docs/task-queues.md`](docs/task-queues.md) lists every queue, its subject, and each action with its arguments, result and retries. Update it when a queue or an action changes.
 - `pkg/stripetask` holds the tasks that store a stripe. They read and write the stripe tables themselves, through the task, so that a stripe's rows commit with the task that decided them.
 
 **Services (pkg/)**
