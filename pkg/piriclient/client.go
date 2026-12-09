@@ -366,7 +366,9 @@ type ReleaseRequest struct {
 	// arguments link to its task, and the invocation itself is sent in the
 	// request container so the node can verify it.
 	Cause ucan.Invocation
-	// CauseProofs are the delegations proving the space authorized a removal.
+	// CauseProofs are the delegations that prove what the node is shown:
+	// that the space authorized a removal, or the /stripe/add of a stripe
+	// that failed.
 	CauseProofs []ucan.Delegation
 	// CauseReceipts are sent with the cause: the receipt of a /stripe/accept
 	// that failed.
