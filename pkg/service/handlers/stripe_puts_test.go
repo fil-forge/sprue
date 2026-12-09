@@ -538,6 +538,61 @@ func TestStripeAccept(t *testing.T) {
 		w.accepted(t, add, container.New(container.WithReceipts(testutil.Must(w.agentStore.GetReceipt(ctx, add.accInv.Task().Link()))(t))))
 	})
 
+	t.Run("answers an add delivered again after the stripe settled", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		// The response is lost, and with it the record of the add's receipt.
+		w.dropResponse = true
+		first := w.addStripe(t, stripecmds.Copies(3), 1024)
+		digest := testutil.RandomMultihash(t)
+		ok := w.accepted(t, first, w.putAll(t, first, []multihash.Multihash{digest, digest, digest}))
+
+		req := execution.NewRequest(ctx, first.inv)
+		res := testutil.Must(execution.NewResponse(first.inv.Task().Link(), execution.WithIssuer(w.uploadService)))(t)
+		require.NoError(t, w.add.Handler([]execution.Batch{{Request: req, Response: res}}))
+		addOK := testutil.Must(stripecmds.Add.Unpack(res.Receipt()))(t)
+		require.Equal(t, first.accInv.Task().Link(), addOK.Site.Task)
+
+		// The answer carries the tasks first issued, each put's receipt, and
+		// the stripe's outcome with the location commitments it names.
+		meta := res.Metadata()
+		byLink := map[cid.Cid]ucan.Invocation{}
+		for _, inv := range meta.Invocations() {
+			byLink[inv.Link()] = inv
+		}
+		for _, slot := range first.slots {
+			require.Contains(t, byLink, slot.putInv.Link(), "the answer carries each put")
+			_, found := meta.Receipt(slot.putInv.Task().Link())
+			require.True(t, found, "the answer carries each put receipt")
+		}
+		require.Equal(t, ok, w.accepted(t, first, meta))
+		for _, site := range ok.Site {
+			require.NoError(t, checkLocationContent(byLink[site], digest))
+		}
+		total := 0
+		for _, n := range w.allocations() {
+			total += n
+		}
+		require.Equal(t, 3, total, "nothing is allocated twice")
+	})
+
+	t.Run("forgets a settled stripe once it is no longer kept", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		first := w.addStripe(t, stripecmds.Copies(3), 1024)
+		digest := testutil.RandomMultihash(t)
+		w.accepted(t, first, w.putAll(t, first, []multihash.Multihash{digest, digest, digest}))
+
+		subject := taskqueue.StripeSubject(first.inv.Task().Link())
+		due, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionForget)
+		require.NoError(t, err)
+		require.Len(t, due[subject], 1, "a settled stripe is forgotten once")
+		_, err = w.runner.Wait(ctx, taskqueue.Stripe, due[subject][0])
+		require.NoError(t, err)
+
+		// Nothing is left to answer the add with, so it is allocated anew.
+		again := w.send(t, first.inv)
+		require.NotEqual(t, first.accInv.Task().Link(), again.accInv.Task().Link())
+	})
+
 	t.Run("keeps the stripe a space already holds", func(t *testing.T) {
 		// Six nodes, so the second add has nodes the first did not use.
 		w := newStripePutWorld(t, 6)

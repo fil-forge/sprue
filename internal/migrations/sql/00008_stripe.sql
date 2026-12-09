@@ -7,9 +7,18 @@
 --
 -- accept is the /stripe/accept task the stripe's receipt is issued for.
 --
+-- issued is the tasks issued for the stripe and the receipts of its
+-- allocations, as an encoded container: each slot's /blob/allocate with its
+-- receipt, its /http/put and its /blob/accept, and the /stripe/accept. The
+-- stripe is settled from it, and a /stripe/add delivered again is answered
+-- with it.
+--
 -- outcome is the stripe's /stripe/accept receipt with the invocations it
--- names, as an encoded container. It is set once the outcome is decided, and
--- the row is deleted once it is published.
+-- names, as an encoded container. It is set once the outcome is decided.
+--
+-- settled_at is when the outcome was published. A settled stripe is kept so
+-- that its /stripe/add, delivered again, is answered as it was: until that
+-- invocation expires, and for no longer than a day.
 --
 -- accepting is set before any storage node is asked to accept a piece of the
 -- stripe. From then until the stripe's outcome is decided its pieces count as
@@ -29,6 +38,8 @@ CREATE TABLE stripe_pending (
     outcome     BYTEA,
     accepting   BOOLEAN     NOT NULL DEFAULT FALSE,
     cause       BYTEA       NOT NULL,
+    issued      BYTEA       NOT NULL,
+    settled_at  TIMESTAMPTZ,
     inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

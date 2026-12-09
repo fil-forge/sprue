@@ -7,7 +7,7 @@ type Put struct {
 	// Digest is the digest of the bytes sent. It is nil for a put that
 	// failed, or that reported no digest of the stripe's hash function.
 	Digest []byte `cborgen:"digest,omitempty"`
-	// Receipt is the encoded receipt that reported Digest.
+	// Receipt is the encoded receipt of the put.
 	Receipt []byte `cborgen:"receipt,omitempty"`
 }
 
@@ -79,8 +79,9 @@ type AllocateResult struct {
 	// stripe. It is empty when the stripe could not be allocated.
 	Accept string `cborgen:"accept,omitempty"`
 	// Message is the encoded container of the tasks issued for the stripe
-	// and the receipts of its allocations. It is empty for a stripe that an
-	// earlier run allocated.
+	// and the receipts of its allocations. For a stripe that an earlier run
+	// allocated it also carries the receipts of the puts concluded since,
+	// and the stripe's outcome once it is decided.
 	Message []byte `cborgen:"message,omitempty"`
 	// Failure names why the stripe could not be allocated.
 	Failure string `cborgen:"failure,omitempty"`

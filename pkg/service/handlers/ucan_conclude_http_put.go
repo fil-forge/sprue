@@ -23,7 +23,6 @@ import (
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/fil-forge/ucantone/ucan/receipt"
-	"github.com/fil-forge/ucantone/validator"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
@@ -80,7 +79,7 @@ func NewHTTPPutConcludeHandler(
 			// space: it is not accepted here and not listed in the space.
 			// The puts that complete a stripe are answered with its
 			// /stripe/accept receipt.
-			conclusions, stripes, err := recordStripePuts(ctx, agentStore, stripePuts, allocInvs, conclusions, log)
+			conclusions, stripes, err := recordStripePuts(ctx, stripePuts, allocInvs, conclusions, log)
 			if err != nil {
 				return nil, err
 			}
@@ -181,19 +180,12 @@ func allocationsOf(ctx context.Context, agentStore agent.Store, conclusions []Co
 // completed.
 //
 // A put that failed, or that reports no digest of the allocation's hash
-// function, is recorded as failed, so the stripe can be given up on.
-//
-// The first report for a slot stands, so a report is recorded only for the
-// put this service issued for the slot, with a receipt signed by that put's
-// issuer. Any other report is dropped and leaves the slot open.
-func recordStripePuts(ctx context.Context, agentStore agent.Store, recorder stripetask.PutRecorder, allocInvs map[cid.Cid]ucan.Invocation, conclusions []Conclusion, log *zap.Logger) ([]Conclusion, []ucan.Container, error) {
-	type slotPut struct {
-		conclusion Conclusion
-		allocInv   ucan.Invocation
-		slot       uint64
-	}
-	var slotPuts []slotPut
-	var putTasks []cid.Cid
+// function, is recorded as failed, so the stripe can be given up on. Each
+// report carries its receipt, which the stripe checks against the put it
+// issued for the slot.
+func recordStripePuts(ctx context.Context, recorder stripetask.PutRecorder, allocInvs map[cid.Cid]ucan.Invocation, conclusions []Conclusion, log *zap.Logger) ([]Conclusion, []ucan.Container, error) {
+	var adds []cid.Cid
+	byAdd := map[cid.Cid][]stripetask.Put{}
 	blobs := make([]Conclusion, 0, len(conclusions))
 	for _, conclusion := range conclusions {
 		// The destination was decoded once already, by allocationsOf.
@@ -208,49 +200,25 @@ func recordStripePuts(ctx context.Context, agentStore agent.Store, recorder stri
 			blobs = append(blobs, conclusion)
 			continue
 		}
-		slotPuts = append(slotPuts, slotPut{conclusion, allocInv, slot})
-		putTasks = append(putTasks, conclusion.Invocation.Task().Link())
-	}
-	if len(slotPuts) == 0 {
-		return blobs, nil, nil
-	}
-	issuedPuts, err := agentStore.GetInvocations(ctx, putTasks)
-	if err != nil {
-		log.Error("failed to get put invocations", zap.Error(err))
-		return nil, nil, fmt.Errorf("getting put invocations: %w", err)
-	}
-
-	var adds []cid.Cid
-	byAdd := map[cid.Cid][]stripetask.Put{}
-	for i, sp := range slotPuts {
-		conclusion, allocInv, slot := sp.conclusion, sp.allocInv, sp.slot
 		log := log.With(zap.Stringer("ran", conclusion.Receipt.Ran()), zap.Uint64("slot", slot))
-
-		issued, ok := issuedPuts[putTasks[i]]
-		if !ok {
-			log.Warn("dropping the report of a put that was not issued for the stripe")
-			continue
-		}
-		if err := verifyPutReceipt(ctx, issued, conclusion.Receipt); err != nil {
-			log.Warn("dropping an unverified report of a stripe put", zap.Error(err))
-			continue
-		}
 
 		var allocArgs blobcmds.AllocateArguments
 		if err := allocArgs.UnmarshalCBOR(bytes.NewReader(allocInv.ArgumentsBytes())); err != nil {
 			log.Error("failed to unmarshal allocate arguments", zap.Error(err))
 			return nil, nil, fmt.Errorf("unmarshaling allocate arguments: %w", err)
 		}
-		put := stripetask.Put{Slot: slot}
+		encoded, err := receipt.Encode(conclusion.Receipt)
+		if err != nil {
+			log.Error("failed to encode put receipt", zap.Error(err))
+			return nil, nil, fmt.Errorf("encoding put receipt: %w", err)
+		}
+		put := stripetask.Put{Slot: slot, Receipt: encoded}
 		if conclusion.Receipt.Out().IsErr() {
 			log.Warn("put of a stripe piece failed")
 		} else if digest, err := putDigest(conclusion.Receipt, allocArgs.Blob.DigestCode()); err != nil {
 			log.Warn("put of a stripe piece reports no usable digest", zap.Error(err))
-		} else if encoded, err := receipt.Encode(conclusion.Receipt); err != nil {
-			log.Error("failed to encode put receipt", zap.Error(err))
-			return nil, nil, fmt.Errorf("encoding put receipt: %w", err)
 		} else {
-			put.Digest, put.Receipt = digest, encoded
+			put.Digest = digest
 		}
 		if _, seen := byAdd[allocArgs.Cause]; !seen {
 			adds = append(adds, allocArgs.Cause)
@@ -270,23 +238,6 @@ func recordStripePuts(ctx context.Context, agentStore agent.Store, recorder stri
 		}
 	}
 	return blobs, outcomes, nil
-}
-
-// verifyPutReceipt checks that rcpt is signed by the issuer of put.
-func verifyPutReceipt(ctx context.Context, put ucan.Invocation, rcpt ucan.Receipt) error {
-	if rcpt.Issuer() != put.Issuer() {
-		return fmt.Errorf("receipt is issued by %s, the put by %s", rcpt.Issuer(), put.Issuer())
-	}
-	// A receipt is an /ucan/assert/receipt invocation on the wire; verify its
-	// signature as one.
-	rcptInv, err := invocation.Decode(rcpt.Bytes())
-	if err != nil {
-		return fmt.Errorf("decoding receipt: %w", err)
-	}
-	if err := validator.ValidateToken(ctx, rcptInv); err != nil {
-		return fmt.Errorf("verifying receipt: %w", err)
-	}
-	return nil
 }
 
 // resolveAllocations turns each delivered put receipt into the allocation it
