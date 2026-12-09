@@ -29,14 +29,14 @@ here runs on the memory backend.
 |---|---|---|
 | `queue-stripe` | The `/stripe/add` task link of the stripe | 4 |
 | `queue-space-stripe` | `<space DID>/<stripe link>` | 8 |
-| `queue-space-piece` | `<space DID>/<provider DID>/<piece digest>` | 16 |
+| `queue-space-node-piece` | `<space DID>/<provider DID>/<piece digest>` | 16 |
 
 - **`queue-stripe`** holds the work on a stripe from its allocation until it
   is forgotten. A stripe has no link until every piece has a digest, so the
   subject is the task that asked for it.
 - **`queue-space-stripe`** holds the work on a stored stripe in one space.
   Accepting and removing the same stripe in the same space never overlap.
-- **`queue-space-piece`** holds the work on one claim: a piece that one
+- **`queue-space-node-piece`** holds the work on one claim: a piece that one
   storage node keeps for one space. Accepting a piece and releasing its claim
   never overlap.
 
@@ -106,8 +106,8 @@ receipt either way. The stripe is settled when it ends.
 - **Retries:** 8 attempts, from 1 second up to a minute apart, when a storage
   node or the agent store cannot be reached.
 - **Runs as children:** `queue-space-stripe.hold` for the stripe's turn in its
-  space, then `queue-space-piece.add` for each piece's turn on its node.
-- **Queues:** `queue-space-piece.release` for each piece a node accepted when
+  space, then `queue-space-node-piece.add` for each piece's turn on its node.
+- **Queues:** `queue-space-node-piece.release` for each piece a node accepted when
   the stripe fails, and `queue-stripe.forget`.
 
 ### `queue-stripe.forget`
@@ -147,11 +147,11 @@ commit. Removing a stripe the space does not hold does nothing.
     it, as an encoded container. The storage nodes are shown it.
 - **Result:** none.
 - **Retries:** none.
-- **Queues:** `queue-space-piece.release` for each piece.
+- **Queues:** `queue-space-node-piece.release` for each piece.
 
-## Actions on `queue-space-piece`
+## Actions on `queue-space-node-piece`
 
-### `queue-space-piece.add`
+### `queue-space-node-piece.add`
 
 Takes a piece's turn on its storage node for the task that runs it, which is
 about to have the node accept the piece. The handler does nothing itself.
@@ -163,7 +163,7 @@ about to have the node accept the piece. The handler does nothing itself.
 - **Result:** none.
 - **Retries:** none.
 
-### `queue-space-piece.release`
+### `queue-space-node-piece.release`
 
 Asks a storage node to release a space's claim on a piece, with a
 `/blob/release` invocation. It does nothing when something else in the space
