@@ -60,12 +60,15 @@ type Pending struct {
 	Pieces []Piece
 }
 
-// Slot names one slot of a pending stripe.
+// Slot names one slot of a stripe that was allocated.
 type Slot struct {
 	// Task is the link of the `/stripe/add` task that allocated the stripe.
 	Task cid.Cid
 	// Slot is the slot's position in the stripe.
 	Slot uint64
+	// Settled says the stripe's outcome is decided, so the slot takes no
+	// more puts.
+	Settled bool
 }
 
 // Stripe is a complete stripe a space holds.
@@ -90,10 +93,11 @@ type Store interface {
 	// GetPending returns the pending stripe of a `/stripe/add` task. May
 	// return [ErrPendingNotFound].
 	GetPending(ctx context.Context, task cid.Cid) (Pending, error)
-	// PendingSlots returns the slot of a pending stripe that each
-	// `/blob/allocate` task link allocated, by that link. A link that
-	// allocated no slot of a pending stripe is absent from the result.
-	PendingSlots(ctx context.Context, allocations []cid.Cid) (map[cid.Cid]Slot, error)
+	// Slots returns the stripe slot that each `/blob/allocate` task link
+	// allocated, by that link. A link that allocated no slot is absent from
+	// the result. A stripe's slots are known for as long as an upload
+	// address of its allocations takes bytes.
+	Slots(ctx context.Context, allocations []cid.Cid) (map[cid.Cid]Slot, error)
 	// Get returns a stripe a space holds. May return [ErrStripeNotFound].
 	Get(ctx context.Context, space did.DID, stripe cid.Cid) (Stripe, error)
 	// HasPiece reports whether a stripe the space holds has a piece with the
