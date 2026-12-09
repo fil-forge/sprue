@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 
@@ -421,6 +422,54 @@ func TestStripeAccept(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("releases what was accepted when a node stays out of reach until the deadline", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		down := w.nodes[add.slots[2].provider]
+		down.unavailable.Store(1 << 20)
+		digest := testutil.RandomMultihash(t)
+
+		// The other two nodes accept, and the stripe stays pending. The
+		// conclusion does not wait for it.
+		conclusions := make([]Conclusion, 3)
+		for slot := range conclusions {
+			conclusions[slot] = w.put(t, add, slot, digest)
+		}
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		meta, err := w.conclude.Handler(short, conclusions)
+		require.NoError(t, err)
+		require.Nil(t, meta)
+		_, err = w.stripes.GetPending(ctx, add.inv.Task().Link())
+		require.NoError(t, err)
+
+		// The deadline passes, and every attempt to settle is brought
+		// forward until the stripe is given up on.
+		subject := taskqueue.StripeSubject(add.inv.Task().Link())
+		var rcpt ucan.Receipt
+		require.Eventually(t, func() bool {
+			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionSettle)
+			require.NoError(t, err)
+			rcpt, err = w.agentStore.GetReceipt(ctx, add.accInv.Task().Link())
+			return err == nil
+		}, 60*time.Second, 100*time.Millisecond, "the stripe is given up on")
+		require.Equal(t, stripecmds.StripeExpiredErrorName,
+			w.refused(t, add, container.New(container.WithReceipts(rcpt))))
+
+		// Every node is asked to release the piece, the two that accepted
+		// and the one that may have, and shown the failure.
+		down.unavailable.Store(0)
+		for _, rels := range w.awaitReleases(t, 3) {
+			require.Len(t, rels, 1)
+			rel := rels[0]
+			require.Equal(t, digest, rel.args.Digest)
+			require.Equal(t, add.accInv.Task().Link(), rel.args.Cause)
+			require.NotNil(t, rel.receipt, "the request carries the receipt of the stripe accept")
+			require.Equal(t, rcpt.Link(), rel.receipt.Link())
+			require.NotNil(t, rel.add, "the request carries the stripe add the piece was allocated for")
 		}
 	})
 

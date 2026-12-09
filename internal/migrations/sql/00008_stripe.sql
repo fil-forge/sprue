@@ -55,6 +55,10 @@ CREATE TABLE stripe_pending_piece (
     PRIMARY KEY (task, slot)
 );
 
+-- Finds the pieces of pending stripes that rely on one storage node's claim,
+-- which are counted before the claim is released.
+CREATE INDEX stripe_pending_piece_claim ON stripe_pending_piece (digest, provider);
+
 -- A complete stripe a space holds. stripe is S, the link of record, which is
 -- the DAG-CBOR stripe record. cause is the /stripe/add task link.
 CREATE TABLE stripe (

@@ -450,19 +450,6 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	}
 	log = log.With(zap.Stringer("stripe", stripe))
 
-	// A node may hold a claim for the stripe from here on. That is recorded
-	// before any node is asked, so a release of the same claim leaves it
-	// while the stripe is undecided, and the stripe releases it if it fails.
-	if !pending.accepting {
-		if err := ex.Write(ctx, `UPDATE stripe_pending SET accepting = TRUE WHERE task = $1`, add.String()); err != nil {
-			return nil, err
-		}
-		if err := ex.Checkpoint(ctx); err != nil {
-			return nil, err
-		}
-		pending.accepting = true
-	}
-
 	// From here to the commit nothing else is done for the stripe in this
 	// space.
 	var holdArgs bytes.Buffer
@@ -492,6 +479,22 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 		log.Debug("space already holds the stripe")
 		t.reject(ctx, pending, allSlots, log)
 		return &outcome{ok: &stripecmds.AcceptOK{Stripe: stripe, Site: sites}, invs: commitments}, nil
+	}
+
+	// A node may hold a claim for the stripe from here on. That is recorded
+	// before any node is asked, so a release of the same claim leaves it
+	// while the stripe is undecided, and the stripe releases it if it fails.
+	// A stripe the space already holds asks no node, and is not marked: it
+	// would keep a claim it never comes to rely on. The checkpoint keeps the
+	// stripe's turn.
+	if !pending.accepting {
+		if err := ex.Write(ctx, `UPDATE stripe_pending SET accepting = TRUE WHERE task = $1`, add.String()); err != nil {
+			return nil, err
+		}
+		if err := ex.Checkpoint(ctx); err != nil {
+			return nil, err
+		}
+		pending.accepting = true
 	}
 
 	slots, err := t.tasksOf(ctx, pending)
