@@ -70,7 +70,7 @@ type pendingPiece struct {
 	digest multihash.Multihash
 	// failed says the slot's put was concluded without a usable digest.
 	failed bool
-	// put is the encoded receipt that reported digest.
+	// put is the encoded receipt of the slot's put, once it is concluded.
 	put []byte
 }
 
@@ -316,6 +316,11 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	var args SettleArgs
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding settle arguments: %w", err))
+	}
+	// The deadline of a stripe that was forgotten is not the deadline of the
+	// stripe its /stripe/add was allocated again for.
+	if args.Accept != "" && args.Accept != pending.accept.String() {
+		return nil, nil
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
 	complete := true

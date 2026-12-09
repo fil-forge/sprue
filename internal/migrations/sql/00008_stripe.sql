@@ -53,8 +53,9 @@ CREATE TABLE stripe_pending (
 -- digest of the stripe's hash function. A slot has a digest or is failed,
 -- never both.
 --
--- put is the receipt of the slot's /http/put that reported digest, which the
--- storage node is shown when it is asked to accept the piece.
+-- put is the receipt of the slot's /http/put, set when the put is concluded.
+-- The storage node is shown the receipt that reported digest when it is asked
+-- to accept the piece.
 CREATE TABLE stripe_pending_piece (
     task     TEXT    NOT NULL REFERENCES stripe_pending (task) ON DELETE CASCADE,
     slot     INTEGER NOT NULL,

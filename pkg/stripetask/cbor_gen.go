@@ -365,9 +365,40 @@ func (t *SettleArgs) MarshalCBOR(w io.Writer) error {
 	}
 
 	cw := cbg.NewCborWriter(w)
+	fieldCount := 2
 
-	if _, err := cw.Write([]byte{161}); err != nil {
+	if t.Accept == "" {
+		fieldCount--
+	}
+
+	if _, err := cw.Write(cbg.CborEncodeMajorType(cbg.MajMap, uint64(fieldCount))); err != nil {
 		return err
+	}
+
+	// t.Accept (string) (string)
+	if t.Accept != "" {
+
+		if len("accept") > 8192 {
+			return xerrors.Errorf("Value in field \"accept\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("accept"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("accept")); err != nil {
+			return err
+		}
+
+		if len(t.Accept) > 8192 {
+			return xerrors.Errorf("Value in field t.Accept was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Accept))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string(t.Accept)); err != nil {
+			return err
+		}
 	}
 
 	// t.Expire (bool) (bool)
@@ -429,7 +460,18 @@ func (t *SettleArgs) UnmarshalCBOR(r io.Reader) (err error) {
 		}
 
 		switch string(nameBuf[:nameLen]) {
-		// t.Expire (bool) (bool)
+		// t.Accept (string) (string)
+		case "accept":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 8192)
+				if err != nil {
+					return err
+				}
+
+				t.Accept = string(sval)
+			}
+			// t.Expire (bool) (bool)
 		case "expire":
 
 			maj, extra, err = cr.ReadHeader()

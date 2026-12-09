@@ -288,7 +288,7 @@ func (t *Tasks) storePending(
 		}
 	}
 	var settleArgs bytes.Buffer
-	if err := (&SettleArgs{Expire: true}).MarshalCBOR(&settleArgs); err != nil {
+	if err := (&SettleArgs{Expire: true, Accept: accInv.Task().Link().String()}).MarshalCBOR(&settleArgs); err != nil {
 		return nil, fmt.Errorf("encoding settle arguments: %w", err)
 	}
 	if _, err := ex.Submit(ctx, taskrunner.Spec{

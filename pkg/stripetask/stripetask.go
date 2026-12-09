@@ -284,9 +284,9 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 		reported[put.Slot] = true
 		if put.Digest == nil {
 			err = ex.Write(ctx, `
-				UPDATE stripe_pending_piece SET failed = TRUE
+				UPDATE stripe_pending_piece SET failed = TRUE, put = $3
 				WHERE task = $1 AND slot = $2 AND digest IS NULL AND NOT failed
-			`, task.Subject, int64(put.Slot))
+			`, task.Subject, int64(put.Slot), put.Receipt)
 		} else {
 			err = ex.Write(ctx, `
 				UPDATE stripe_pending_piece SET digest = $3, put = $4

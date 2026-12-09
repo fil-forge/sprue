@@ -9,6 +9,7 @@ import (
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
+	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/sprue/internal/testutil"
 	"github.com/fil-forge/sprue/pkg/httpput"
 	"github.com/fil-forge/sprue/pkg/store/agent"
@@ -591,6 +592,32 @@ func TestStripeAccept(t *testing.T) {
 		// Nothing is left to answer the add with, so it is allocated anew.
 		again := w.send(t, first.inv)
 		require.NotEqual(t, first.accInv.Task().Link(), again.accInv.Task().Link())
+
+		// The deadline of the stripe that was forgotten is still queued. It
+		// is not the new stripe's deadline, and leaves it pending.
+		var stale taskrunner.TaskID
+		require.NoError(t, w.pool.QueryRow(ctx, `SELECT id FROM `+taskrunner.TasksTable("public", taskqueue.Stripe)+
+			` WHERE subject = $1 AND action = $2 AND state = 'pending' ORDER BY created ASC LIMIT 1`,
+			subject, stripetask.ActionSettle).Scan(&stale))
+		require.NoError(t, w.runner.ExpediteTasks(ctx, taskqueue.Stripe, stale))
+		_, err = w.runner.Wait(ctx, taskqueue.Stripe, stale)
+		require.NoError(t, err)
+		_, err = w.stripes.GetPending(ctx, again.inv.Task().Link())
+		require.NoError(t, err, "the new stripe is still pending")
+	})
+
+	t.Run("answers an add delivered again with the receipt of a put that failed", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		first := w.addStripe(t, stripecmds.Copies(3), 1024)
+		_, err := w.conclude.Handler(ctx, []Conclusion{w.put(t, first, 0, nil)})
+		require.NoError(t, err)
+
+		req := execution.NewRequest(ctx, first.inv)
+		res := testutil.Must(execution.NewResponse(first.inv.Task().Link(), execution.WithIssuer(w.uploadService)))(t)
+		require.NoError(t, w.add.Handler([]execution.Batch{{Request: req, Response: res}}))
+		rcpt, found := res.Metadata().Receipt(first.slots[0].putInv.Task().Link())
+		require.True(t, found, "the answer carries the failed put's receipt")
+		require.True(t, rcpt.Out().IsErr())
 	})
 
 	t.Run("keeps the stripe a space already holds", func(t *testing.T) {
