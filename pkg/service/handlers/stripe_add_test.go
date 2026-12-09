@@ -415,7 +415,7 @@ func TestStripeAdd(t *testing.T) {
 			"a day":     invocation.WithExpiration(ucan.UnixTimestamp(time.Now().Add(24 * time.Hour).Unix())),
 		} {
 			add := w.send(t, w.invoke(t, w.space.DID(), args, opt))
-			require.Equal(t, stripetask.InvalidExpirationErrorName, failureName(t, add.receipt), name)
+			require.Equal(t, stripecmds.InvalidExpirationErrorName, failureName(t, add.receipt), name)
 		}
 		for _, node := range w.nodes {
 			require.Empty(t, node.Allocates(), "nothing is allocated for an add that is refused")

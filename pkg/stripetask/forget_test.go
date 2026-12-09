@@ -53,7 +53,7 @@ func TestCheckAddExpiry(t *testing.T) {
 	// An issuer's clock may run a little ahead.
 	require.NoError(t, CheckAddExpiry(at(MaxAddValidity+AddValiditySkew-time.Second), now))
 
-	require.Equal(t, InvalidExpirationErrorName, named(CheckAddExpiry(nil, now)))
-	require.Equal(t, InvalidExpirationErrorName, named(CheckAddExpiry(at(MaxAddValidity+AddValiditySkew+2*time.Second), now)))
-	require.Equal(t, InvalidExpirationErrorName, named(CheckAddExpiry(at(24*time.Hour), now)))
+	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(nil, now)))
+	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(at(MaxAddValidity+AddValiditySkew+2*time.Second), now)))
+	require.Equal(t, stripecmds.InvalidExpirationErrorName, named(CheckAddExpiry(at(24*time.Hour), now)))
 }

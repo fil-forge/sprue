@@ -43,19 +43,15 @@ const (
 	AddValiditySkew = time.Minute
 )
 
-// InvalidExpirationErrorName names the failure of a /stripe/add that does
-// not expire, or that expires more than [MaxAddValidity] ahead.
-const InvalidExpirationErrorName = "InvalidExpiration"
-
 // CheckAddExpiry reports whether a /stripe/add that expires at exp, received
 // at now, is valid for no longer than it may be. It returns a named failure
 // when it is not.
 func CheckAddExpiry(exp *ucan.UnixTimestamp, now time.Time) error {
 	if exp == nil {
-		return ucanerrors.New(InvalidExpirationErrorName, "a %s must expire", stripecmds.Add.Command)
+		return ucanerrors.New(stripecmds.InvalidExpirationErrorName, "a %s must expire", stripecmds.Add.Command)
 	}
 	if time.Unix(int64(*exp), 0).After(now.Add(MaxAddValidity + AddValiditySkew)) {
-		return ucanerrors.New(InvalidExpirationErrorName, "a %s must expire within %s", stripecmds.Add.Command, MaxAddValidity)
+		return ucanerrors.New(stripecmds.InvalidExpirationErrorName, "a %s must expire within %s", stripecmds.Add.Command, MaxAddValidity)
 	}
 	return nil
 }
