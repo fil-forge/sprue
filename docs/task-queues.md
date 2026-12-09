@@ -6,7 +6,8 @@ subject is on each, and every action with its arguments, result and retries.
 
 The queues are named in `pkg/taskqueue`. The actions and their handlers are in
 `pkg/stripetask`, and the argument types in `pkg/stripetask/types.go`.
-Arguments and results are CBOR maps. The runner needs Postgres, so nothing
+Arguments are CBOR maps. A result is a CBOR map only where its type is named;
+the others are described with their action. The runner needs Postgres, so nothing
 here runs on the memory backend.
 
 ## How the runner behaves
@@ -78,8 +79,8 @@ report for a slot stands.
 - **Arguments (`PutArgs`):**
   - `puts`: a list, each with `slot` (the slot the put filled) and `receipt`
     (the encoded receipt of the put).
-- **Result:** the ID of the `queue-stripe.accept` task it queued, when every
-  slot now has a report. Otherwise nothing.
+- **Result:** the ID of the `queue-stripe.accept` task it queued, as its raw
+  bytes, when every slot now has a report. Otherwise nothing.
 - **Retries:** none.
 - **Queues:** `queue-stripe.accept`, once every slot has a report.
 
@@ -94,10 +95,12 @@ receipt either way. The stripe is settled when it ends.
   waits up to 30 seconds for the one its puts caused, to answer with the
   receipt.
 - **Arguments (`AcceptArgs`):**
-  - `expire`: true for the deadline. A stripe that is still pending is then
-    given up on.
-  - `accept`: set on the deadline only. The link of the `/stripe/accept` task
-    of the stripe the deadline was set for. A deadline that names another
+  - `expire`: true for the deadline. A stripe with a slot that still has no
+    report is then given up on. One with every slot reported is accepted as
+    usual, which is how a stripe whose earlier attempts ran out is tried once
+    more, and it is given up on only if that fails too.
+  - `accept`: the link of the `/stripe/accept` task of the stripe the task
+    was queued for. A task that names another
     stripe's task does nothing.
 - **Result:** the encoded outcome, which is the `/stripe/accept` receipt and
   the invocations it names.
@@ -115,11 +118,14 @@ receipt either way. The stripe is settled when it ends.
 Deletes the rows of a settled stripe.
 
 - **Submitted by:** `queue-stripe.accept`.
-- **Arguments:** none.
+- **Arguments (`ForgetArgs`):**
+  - `accept`: the link of the `/stripe/accept` task of the stripe that
+    settled. The task leaves a row with another.
 - **Result:** none.
 - **Timing:** runs at the later of two times: when the `/stripe/add` expires
-  (an add is refused unless it expires within an hour), and when the stripe's upload
-  addresses stop taking bytes.
+  (an add is refused unless it expires within an hour), and the stripe's
+  deadline, which is five minutes after its last upload address stops taking
+  bytes.
 - **Retries:** 12 attempts, from a minute up to an hour apart.
 
 ## Actions on `queue-space-stripe`
@@ -131,7 +137,8 @@ the space holds the stripe.
 
 - **Submitted by:** `queue-stripe.accept`, only as a child.
 - **Arguments (`HoldArgs`):** `space` and `stripe`, as the subject names them.
-- **Result:** the link of the `/stripe/add` task that stored the stripe, or
+- **Result:** the link of the `/stripe/add` task that stored the stripe, as
+  text, or
   nothing when the space does not hold it.
 - **Retries:** none.
 

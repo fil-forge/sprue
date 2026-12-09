@@ -19,7 +19,8 @@ import (
 )
 
 // Key derives the did:key principal that issues a /http/put and signs its
-// receipt from a multihash, so that anyone who knows the multihash can.
+// receipt from a multihash, so that anyone who knows the multihash can sign
+// the receipt.
 func Key(source multihash.Multihash) (multikey.Issuer, error) {
 	if len(source) < ed25519.SeedSize {
 		return nil, fmt.Errorf("expected []byte with length %d, got %d", ed25519.SeedSize, len(source))

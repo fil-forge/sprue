@@ -320,9 +320,9 @@ func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding accept arguments: %w", err))
 	}
-	// The deadline of a stripe that was forgotten is not the deadline of the
-	// stripe its /stripe/add was allocated again for.
-	if args.Expire && args.Accept != pending.accept.String() {
+	// A task queued for a stripe that was forgotten is not for the stripe
+	// its /stripe/add was allocated again for.
+	if args.Accept != pending.accept.String() {
 		return nil, nil
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
@@ -461,11 +461,16 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 	if err := ex.Write(ctx, `UPDATE stripe_pending SET settled_at = NOW() WHERE task = $1`, subject); err != nil {
 		return nil, err
 	}
+	var forgetArgs bytes.Buffer
+	if err := (&ForgetArgs{Accept: pending.accept.String()}).MarshalCBOR(&forgetArgs); err != nil {
+		return nil, fmt.Errorf("encoding forget arguments: %w", err)
+	}
 	forget := forgetAt(pending, time.Now())
 	if _, err := ex.Submit(ctx, taskrunner.Spec{
 		Queue:     taskqueue.Stripe,
 		Subject:   subject,
 		Action:    ActionForget,
+		Args:      forgetArgs.Bytes(),
 		NotBefore: &forget,
 	}); err != nil {
 		return nil, fmt.Errorf("submitting %s: %w", ActionForget, err)
@@ -511,7 +516,15 @@ func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
 // forget is the [ActionForget] handler. Its subject is the stripe's
 // /stripe/add task link.
 func forget(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
-	return nil, ex.Write(ctx, `DELETE FROM stripe_pending WHERE task = $1 AND settled_at IS NOT NULL`, task.Subject)
+	var args ForgetArgs
+	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
+		return nil, taskrunner.Permanent(fmt.Errorf("decoding forget arguments: %w", err))
+	}
+	// The row of a stripe the same /stripe/add was allocated again for is
+	// not this task's to delete.
+	return nil, ex.Write(ctx, `
+		DELETE FROM stripe_pending WHERE task = $1 AND accept = $2 AND settled_at IS NOT NULL
+	`, task.Subject, args.Accept)
 }
 
 // decide works out how the stripe's /stripe/accept ends, accepting the

@@ -18,11 +18,18 @@ type AcceptArgs struct {
 	// Expire says the stripe's deadline has passed: a stripe still pending
 	// is given up on.
 	Expire bool `cborgen:"expire"`
-	// Accept is the link of the /stripe/accept task of the stripe the
-	// deadline was set for, which every deadline names. A /stripe/add that
-	// is allocated again after its stripe was forgotten has another, and
-	// this deadline is not its own.
-	Accept string `cborgen:"accept,omitempty"`
+	// Accept is the link of the /stripe/accept task of the stripe the task
+	// was queued for. A /stripe/add that is allocated again after its
+	// stripe was forgotten has another, and this task is not its own.
+	Accept string `cborgen:"accept"`
+}
+
+// ForgetArgs are the arguments of the [ActionForget] task.
+type ForgetArgs struct {
+	// Accept is the link of the /stripe/accept task of the stripe that
+	// settled. A /stripe/add that is allocated again after its stripe was
+	// forgotten has another, and this task leaves its row.
+	Accept string `cborgen:"accept"`
 }
 
 // RemoveArgs are the arguments of the [ActionRemove] task.

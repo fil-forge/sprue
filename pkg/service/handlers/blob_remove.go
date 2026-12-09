@@ -86,9 +86,11 @@ func NewBlobRemoveHandler(router *routing.Service, nodeProvider piriclient.Provi
 				// claim then stays until the stripe is removed.
 				held, err := stripeStore.HoldsPiece(req.Context(), space, provider, args.Digest)
 				if err != nil {
-					log.Warn("failed to check for a stripe piece, leaving the provider's claim",
+					// The blob stays registered, so the removal can be sent
+					// again: nothing else would release this claim later.
+					log.Error("failed to check for a stripe piece",
 						zap.Stringer("provider", provider), zap.Error(err))
-					continue
+					return fmt.Errorf("checking for a stripe piece: %w", err)
 				}
 				if held {
 					log.Debug("a stripe piece relies on the provider's claim, not releasing",

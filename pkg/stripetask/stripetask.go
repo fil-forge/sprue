@@ -329,7 +329,7 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 	// finds the stripe so, which is how a client has a stripe settled again
 	// after its attempts ran out.
 	var acceptArgs bytes.Buffer
-	if err := (&AcceptArgs{}).MarshalCBOR(&acceptArgs); err != nil {
+	if err := (&AcceptArgs{Accept: pending.accept.String()}).MarshalCBOR(&acceptArgs); err != nil {
 		return nil, fmt.Errorf("encoding accept arguments: %w", err)
 	}
 	accept, err := ex.Submit(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: task.Subject, Action: ActionAccept, Args: acceptArgs.Bytes()})
