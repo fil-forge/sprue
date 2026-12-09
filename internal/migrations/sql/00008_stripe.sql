@@ -71,12 +71,16 @@ CREATE TABLE stripe (
 );
 
 -- Placement: the storage node that holds each slot's piece of a stripe.
+--
+-- site is the node's location commitment for the piece, as an encoded
+-- invocation. A space that adds a stripe it already holds is answered with it.
 CREATE TABLE stripe_piece (
     space    TEXT    NOT NULL,
     stripe   TEXT    NOT NULL,
     slot     INTEGER NOT NULL,
     provider TEXT    NOT NULL,
     digest   TEXT    NOT NULL,
+    site     BYTEA   NOT NULL,
     PRIMARY KEY (space, stripe, slot),
     FOREIGN KEY (space, stripe) REFERENCES stripe (space, stripe) ON DELETE CASCADE
 );

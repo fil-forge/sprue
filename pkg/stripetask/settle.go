@@ -468,13 +468,9 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	if len(held) > 0 {
 		// The space holds the stripe: the pieces it holds stay, and the new
 		// ones are not wanted.
-		cause, err := cid.Decode(string(held))
+		sites, commitments, err := heldSites(ctx, ex.DB(), pending.space, stripe)
 		if err != nil {
-			return nil, broken("parsing the cause of the stripe held: %w", err)
-		}
-		sites, commitments, err := t.heldSites(ctx, cause)
-		if err != nil {
-			return nil, retry("reading the stripe the space holds: %w", err)
+			return nil, err
 		}
 		log.Debug("space already holds the stripe")
 		t.reject(ctx, pending, allSlots, log)
@@ -565,10 +561,10 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	}
 	for slot, piece := range accepted {
 		if err := ex.Write(ctx, `
-			INSERT INTO stripe_piece (space, stripe, slot, provider, digest) VALUES ($1, $2, $3, $4, $5)
+			INSERT INTO stripe_piece (space, stripe, slot, provider, digest, site) VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (space, stripe, slot) DO NOTHING
 		`, pending.space.String(), stripe.String(), slot, pending.pieces[slot].provider.String(),
-			digestutil.Format(digests[slot])); err != nil {
+			digestutil.Format(digests[slot]), piece.commitment); err != nil {
 			return nil, err
 		}
 		out.ok.Site = append(out.ok.Site, piece.site)
@@ -600,53 +596,43 @@ func hold(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byt
 }
 
 // heldSites returns the location commitments of the pieces of a stripe a
-// space holds, in slot order, and their links: the ones named by the
-// /stripe/accept receipt of the /stripe/add that stored it.
-func (t *Tasks) heldSites(ctx context.Context, cause cid.Cid) ([]cid.Cid, []ucan.Invocation, error) {
-	addRcpt, err := t.agent.GetReceipt(ctx, cause)
+// space holds, in slot order, and their links.
+func heldSites(ctx context.Context, db taskrunner.Querier, space did.DID, stripe cid.Cid) ([]cid.Cid, []ucan.Invocation, error) {
+	rows, err := db.Query(ctx, `
+		SELECT site FROM stripe_piece WHERE space = $1 AND stripe = $2 ORDER BY slot ASC
+	`, space.String(), stripe.String())
 	if err != nil {
-		return nil, nil, fmt.Errorf("getting the receipt of the add that stored the stripe: %w", err)
+		return nil, nil, fmt.Errorf("reading the pieces of the stripe the space holds: %w", err)
 	}
-	o, _ := addRcpt.Out().Unpack()
-	var addOK stripecmds.AddOK
-	if err := addOK.UnmarshalCBOR(bytes.NewReader(o)); err != nil {
-		return nil, nil, fmt.Errorf("decoding the result of the add that stored the stripe: %w", err)
+	defer rows.Close()
+	var sites []cid.Cid
+	var commitments []ucan.Invocation
+	for rows.Next() {
+		var encoded []byte
+		if err := rows.Scan(&encoded); err != nil {
+			return nil, nil, fmt.Errorf("reading the pieces of the stripe the space holds: %w", err)
+		}
+		commitment, err := invocation.Decode(encoded)
+		if err != nil {
+			return nil, nil, broken("decoding the location commitment of a piece the space holds: %w", err)
+		}
+		sites = append(sites, commitment.Link())
+		commitments = append(commitments, commitment)
 	}
-	page, err := t.agent.List(ctx, addOK.Site.Task)
-	if err != nil {
-		return nil, nil, fmt.Errorf("listing the messages of the accept that stored the stripe: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("reading the pieces of the stripe the space holds: %w", err)
 	}
-	for _, msg := range page.Results {
-		rcpt, ok := msg.Receipt(addOK.Site.Task)
-		if !ok || rcpt.Out().IsErr() {
-			continue
-		}
-		o, _ := rcpt.Out().Unpack()
-		var acceptOK stripecmds.AcceptOK
-		if err := acceptOK.UnmarshalCBOR(bytes.NewReader(o)); err != nil {
-			return nil, nil, fmt.Errorf("decoding the result of the accept that stored the stripe: %w", err)
-		}
-		byLink := map[cid.Cid]ucan.Invocation{}
-		for _, inv := range msg.Invocations() {
-			byLink[inv.Link()] = inv
-		}
-		commitments := make([]ucan.Invocation, 0, len(acceptOK.Site))
-		for _, site := range acceptOK.Site {
-			if inv, ok := byLink[site]; ok {
-				commitments = append(commitments, inv)
-			}
-		}
-		return acceptOK.Site, commitments, nil
-	}
-	return nil, nil, fmt.Errorf("getting the receipt of the accept that stored the stripe: %w", agent.ErrReceiptNotFound)
+	return sites, commitments, nil
 }
 
 // acceptedPiece is a piece its storage node accepted.
 type acceptedPiece struct {
 	// site is the link of the node's location commitment.
-	site  cid.Cid
-	invs  []ucan.Invocation
-	rcpts []ucan.Receipt
+	site cid.Cid
+	// commitment is the encoded location commitment.
+	commitment []byte
+	invs       []ucan.Invocation
+	rcpts      []ucan.Receipt
 }
 
 // refusedError is a storage node's answer that it does not accept a piece, or
@@ -708,6 +694,9 @@ func (t *Tasks) acceptPiece(ctx context.Context, space did.DID, piece pendingPie
 	// node holds the piece the put reported.
 	if err := checkLocationContent(commitment, piece.digest); err != nil {
 		return nil, &refusedError{err}
+	}
+	if out.commitment, err = invocation.Encode(commitment); err != nil {
+		return nil, broken("encoding the location commitment: %w", err)
 	}
 	return out, nil
 }

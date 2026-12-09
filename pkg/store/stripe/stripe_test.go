@@ -66,8 +66,8 @@ func insertStripe(t *testing.T, pool *pgxpool.Pool, space did.DID, link cid.Cid,
 	require.NoError(t, err)
 	for slot, provider := range providers {
 		_, err := pool.Exec(t.Context(), `
-			INSERT INTO stripe_piece (space, stripe, slot, provider, digest) VALUES ($1, $2, $3, $4, $5)
-		`, space.String(), link.String(), slot, provider.String(), digestutil.Format(digests[slot]))
+			INSERT INTO stripe_piece (space, stripe, slot, provider, digest, site) VALUES ($1, $2, $3, $4, $5, $6)
+		`, space.String(), link.String(), slot, provider.String(), digestutil.Format(digests[slot]), []byte("site"))
 		require.NoError(t, err)
 	}
 }
