@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -483,7 +484,13 @@ func TestStripeAccept(t *testing.T) {
 		require.Eventually(t, func() bool {
 			require.NoError(t, w.runner.ExpediteTasks(ctx, taskqueue.Stripe, due[subject][1]))
 			rcpt, err = w.agentStore.GetReceipt(ctx, add.accInv.Task().Link())
-			return err == nil
+			if err != nil {
+				return false
+			}
+			// The receipt is written before the task commits the stripe
+			// as settled.
+			_, err = w.stripes.GetPending(ctx, add.inv.Task().Link())
+			return errors.Is(err, stripe.ErrPendingNotFound)
 		}, 60*time.Second, 100*time.Millisecond, "the stripe is given up on")
 		require.Equal(t, stripecmds.PieceNotAcceptedErrorName,
 			w.refused(t, add, container.New(container.WithReceipts(rcpt))))
@@ -544,7 +551,13 @@ func TestStripeAccept(t *testing.T) {
 			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionAccept)
 			require.NoError(t, err)
 			rcpt, err = w.agentStore.GetReceipt(ctx, first.accInv.Task().Link())
-			return err == nil
+			if err != nil {
+				return false
+			}
+			// The receipt is written before the task commits the stripe
+			// as settled.
+			_, err = w.stripes.GetPending(ctx, first.inv.Task().Link())
+			return errors.Is(err, stripe.ErrPendingNotFound)
 		}, 60*time.Second, 100*time.Millisecond, "the first stripe is settled")
 		require.Equal(t, stripecmds.StripeExistsErrorName,
 			w.refused(t, first, container.New(container.WithReceipts(rcpt))))
