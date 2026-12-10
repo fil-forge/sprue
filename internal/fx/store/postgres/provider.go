@@ -8,8 +8,10 @@ import (
 	"fmt"
 
 	"github.com/exaring/otelpgx"
+	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/sprue/internal/config"
 	"github.com/fil-forge/sprue/internal/migrations"
+	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -76,7 +78,11 @@ var Module = fx.Module("postgres-store",
 		fx.Annotate(NewStripeStore, fx.As(new(stripe.Store))),
 		fx.Annotate(NewSubscriptionStore, fx.As(new(subscription.Store))),
 		fx.Annotate(NewUploadStore, fx.As(new(upload.Store))),
+		NewTaskRunner,
 	),
+	// The workers run whether or not anything else asks for the runner: a
+	// task left by an earlier process is finished by this one.
+	fx.Invoke(func(*taskrunner.Runner) {}),
 )
 
 // MigratedPool is a *pgxpool.Pool whose schema is guaranteed to be at the head
@@ -187,6 +193,43 @@ func NewMigratedPool(lc fx.Lifecycle, cfg config.PostgresConfig, pool *pgxpool.P
 		},
 	})
 	return &MigratedPool{Pool: pool}
+}
+
+// taskSchema is the Postgres schema the task queues' tables live in, beside
+// the rest of the upload service's.
+const taskSchema = "public"
+
+// NewTaskRunner builds the runner of the upload service's durable task
+// queues over the migrated pool. Handlers register with it as they are
+// constructed, which is before any OnStart hook runs. Its hook creates the
+// queues' tables after the goose migrations, unless migrations are skipped,
+// and starts the workers; OnStop waits for the tasks in hand.
+func NewTaskRunner(lc fx.Lifecycle, cfg config.PostgresConfig, mdb *MigratedPool, logger *zap.Logger) (*taskrunner.Runner, error) {
+	runner, err := taskrunner.New(mdb.Pool, taskrunner.Options{
+		Schema: taskSchema,
+		Queues: taskqueue.Queues(),
+		Logger: logger.Named("tasks"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("creating task runner: %w", err)
+	}
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			if !cfg.SkipMigrations {
+				if err := runner.Migrate(ctx); err != nil {
+					return fmt.Errorf("migrating task queues: %w", err)
+				}
+			}
+			if err := runner.Start(ctx); err != nil {
+				return fmt.Errorf("starting task runner: %w", err)
+			}
+			return nil
+		},
+		OnStop: func(ctx context.Context) error {
+			return runner.Stop(ctx)
+		},
+	})
+	return runner, nil
 }
 
 func NewAgentStore(lc fx.Lifecycle, mdb *MigratedPool, s3Cfg config.S3Config, s3Client *s3.Client) agent.Store {
