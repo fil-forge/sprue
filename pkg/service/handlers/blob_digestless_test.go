@@ -68,6 +68,10 @@ type digestlessPiri struct {
 
 	// unsupported makes every allocation fail with UnsupportedDigestCode.
 	unsupported bool
+	// refuse makes every allocation fail.
+	refuse bool
+	// expires is the expiry the node gives its allocations, in Unix seconds.
+	expires int64
 	// claimContent, when set, is the content the location commitment names in
 	// place of the digest the put receipt reports.
 	claimContent multihash.Multihash
@@ -101,9 +105,12 @@ func newDigestlessPiri(t *testing.T, uploadService identity.Identity) *digestles
 		if p.unsupported {
 			return res.SetFailure(blobcmds.ErrUnsupportedDigestCode)
 		}
+		if p.refuse {
+			return res.SetFailure(errors.New("AllocationRefused", "node is not taking data"))
+		}
 		return res.SetSuccess(&blobcmds.AllocateOK{
 			Size:    args.Blob.Size(),
-			Address: &blobcmds.BlobAddress{URL: commands.CborURL(*putURL), Headers: map[string]string{}},
+			Address: &blobcmds.BlobAddress{URL: commands.CborURL(*putURL), Headers: map[string]string{}, Expires: p.expires},
 		})
 	}))
 
