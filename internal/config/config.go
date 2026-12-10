@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/spf13/viper"
 )
 
@@ -107,6 +108,24 @@ type PostgresConfig struct {
 	// SkipMigrations disables automatic goose migrations on startup. Default
 	// (false) runs migrations.
 	SkipMigrations bool `mapstructure:"skip_migrations"`
+	// TaskWorkers is how many tasks of each durable task queue this
+	// instance runs at once.
+	TaskWorkers TaskWorkersConfig `mapstructure:"task_workers"`
+}
+
+// TaskWorkersConfig holds the number of workers of each durable task queue.
+// A count that is not positive is the queue's default.
+type TaskWorkersConfig struct {
+	// Stripe is the workers of queue-stripe: stripes that are not yet
+	// complete.
+	Stripe int `mapstructure:"stripe"`
+	// SpaceStripe is the workers of queue-space-stripe: stripes being
+	// stored or removed. Each task is a round trip to every storage node
+	// that holds a piece.
+	SpaceStripe int `mapstructure:"space_stripe"`
+	// SpaceNodePiece is the workers of queue-space-node-piece: releases of
+	// a piece on a storage node. Each task is a round trip to one node.
+	SpaceNodePiece int `mapstructure:"space_node_piece"`
 }
 
 // S3Config holds S3 settings.
@@ -203,6 +222,9 @@ func SetDefaults(v *viper.Viper) {
 	// dedicated or larger database should set storage.postgres.max_conns.
 	v.SetDefault("storage.postgres.max_conns", 20)
 	v.SetDefault("storage.postgres.min_conns", 0)
+	v.SetDefault("storage.postgres.task_workers.stripe", taskqueue.DefaultStripeWorkers)
+	v.SetDefault("storage.postgres.task_workers.space_stripe", taskqueue.DefaultSpaceStripeWorkers)
+	v.SetDefault("storage.postgres.task_workers.space_node_piece", taskqueue.DefaultSpaceNodePieceWorkers)
 
 	// S3 defaults (used by the postgres backend for blob payloads)
 	v.SetDefault("storage.s3.endpoint", "http://minio:9000")

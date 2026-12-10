@@ -26,11 +26,14 @@ here runs on the memory backend.
 
 ## Queues
 
-| Queue | Subject | Workers per instance |
+| Queue | Subject | Workers per instance, by default |
 |---|---|---|
 | `queue-stripe` | The `/stripe/add` task link of the stripe | 4 |
 | `queue-space-stripe` | `<space DID>/<stripe link>` | 8 |
 | `queue-space-node-piece` | `<space DID>/<provider DID>/<piece digest>` | 16 |
+
+The worker counts are set under `storage.postgres.task_workers` in the
+configuration: `stripe`, `space_stripe` and `space_node_piece`.
 
 - **`queue-stripe`** holds the work on a stripe from its allocation until it
   is forgotten. A stripe has no link until every piece has a digest, so the
