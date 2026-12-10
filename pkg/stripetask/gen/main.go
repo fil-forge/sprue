@@ -13,7 +13,7 @@ const buildTag = "//go:build !codegen\n\n"
 
 func main() {
 	const cborFile = "../cbor_gen.go"
-	if err := cbg.WriteMapEncodersToFile(cborFile, "stripetask", stripetask.Put{}, stripetask.PutArgs{}); err != nil {
+	if err := cbg.WriteMapEncodersToFile(cborFile, "stripetask", stripetask.Put{}, stripetask.PutArgs{}, stripetask.HoldArgs{}); err != nil {
 		panic(err)
 	}
 	data, err := os.ReadFile(cborFile)
