@@ -3,7 +3,6 @@
 package stripetask
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -17,10 +16,8 @@ import (
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
-	"github.com/fil-forge/ucantone/ipld/datamodel"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
-	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
@@ -85,33 +82,6 @@ func Pieces(args *stripecmds.AddArguments) ([]blobcmds.BlobSpec, int, error) {
 		return nil, 0, blobcmds.ErrUnsupportedDigestCode
 	}
 	return pieces, perDomain, nil
-}
-
-// slotMetadataKey is the key in the metadata of a /blob/allocate
-// invocation that marks the allocation as a piece of a stripe. Its value is
-// the piece's slot.
-const slotMetadataKey = "stripe"
-
-// SlotOf returns the slot an allocation was made for, and false for an
-// allocation that is not a piece of a stripe.
-func SlotOf(allocInv ucan.Invocation) (uint64, bool) {
-	raw := allocInv.MetadataBytes()
-	if len(raw) == 0 {
-		return 0, false
-	}
-	var meta datamodel.Map
-	if err := meta.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
-		return 0, false
-	}
-	switch slot := meta[slotMetadataKey].(type) {
-	case int64:
-		if slot >= 0 {
-			return uint64(slot), true
-		}
-	case uint64:
-		return slot, true
-	}
-	return 0, false
 }
 
 // allocatedSlot is the allocation of one slot's piece on its storage node.
@@ -253,10 +223,7 @@ func allocateSlot(
 		Space: space,
 		Blob:  piece,
 		Cause: cause,
-	}, proofStore,
-		// The mark tells the conclusion of the slot's /http/put that the
-		// allocation is a stripe's piece and not a blob of the space.
-		invocation.WithMetadata(datamodel.Map{slotMetadataKey: int64(slot)}))
+	}, proofStore)
 	if err != nil {
 		return nil, err
 	}

@@ -29,6 +29,7 @@ import (
 	routing_policy_store "github.com/fil-forge/sprue/pkg/store/routing_policy/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storage_provider_store "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
+	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	subscription_store "github.com/fil-forge/sprue/pkg/store/subscription/memory"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/binding"
@@ -327,7 +328,7 @@ func newDigestlessWorld(t *testing.T) *digestlessWorld {
 	nodeProvider := piriclient.NewProvider(uploadService, logger)
 	w.add = NewBlobAddHandler(uploadService, provisioningSvc, router, nodeProvider, w.agentStore, w.blobReg, logger)
 	w.abort = NewBlobAbortHandler(router, nodeProvider, w.agentStore, logger)
-	w.conclude = NewHTTPPutConcludeHandler(router, nodeProvider, w.agentStore, w.blobReg, stripetask.Unavailable{}, logger)
+	w.conclude = NewHTTPPutConcludeHandler(router, nodeProvider, w.agentStore, w.blobReg, stripe_store.New(), stripetask.Unavailable{}, logger)
 	return w
 }
 

@@ -103,6 +103,24 @@ func TestPostgresStore(t *testing.T) {
 
 		_, err = s.GetPending(ctx, testutil.RandomCID(t))
 		require.ErrorIs(t, err, stripe.ErrPendingNotFound)
+
+		// A slot is found by the allocation that made it.
+		unknown := testutil.RandomCID(t)
+		slots, err := s.Slots(ctx, []cid.Cid{pending.Pieces[2].Allocation, unknown, pending.Pieces[0].Allocation})
+		require.NoError(t, err)
+		require.Equal(t, map[cid.Cid]stripe.Slot{
+			pending.Pieces[0].Allocation: {Task: pending.Task, Slot: 0},
+			pending.Pieces[2].Allocation: {Task: pending.Task, Slot: 2},
+		}, slots)
+
+		// A settled stripe's slots are still known, as settled.
+		_, err = pool.Exec(ctx, `UPDATE stripe_pending SET settled_at = NOW() WHERE task = $1`, pending.Task.String())
+		require.NoError(t, err)
+		slots, err = s.Slots(ctx, []cid.Cid{pending.Pieces[0].Allocation})
+		require.NoError(t, err)
+		require.Equal(t, map[cid.Cid]stripe.Slot{
+			pending.Pieces[0].Allocation: {Task: pending.Task, Slot: 0, Settled: true},
+		}, slots)
 	})
 
 	t.Run("gets a stripe a space holds", func(t *testing.T) {

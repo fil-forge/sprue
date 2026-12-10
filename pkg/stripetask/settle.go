@@ -58,6 +58,9 @@ type pendingStripe struct {
 	issued []byte
 	// settled says the outcome is published.
 	settled bool
+	// expires is when the last upload address of the stripe's allocations
+	// stops taking bytes, with a grace period.
+	expires time.Time
 	pieces  []pendingPiece
 }
 
@@ -82,9 +85,9 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	var scheme []byte
 	var size int64
 	err := db.QueryRow(ctx, `
-		SELECT space, accept, scheme, size, outcome, accepting, cause, issued, settled_at IS NOT NULL
+		SELECT space, accept, scheme, size, outcome, accepting, cause, issued, settled_at IS NOT NULL, expires_at
 		FROM stripe_pending WHERE task = $1
-	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting, &p.cause, &p.issued, &p.settled)
+	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting, &p.cause, &p.issued, &p.settled, &p.expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -470,10 +473,22 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 	return encoded, nil
 }
 
-// forgetAt is when a stripe settled at now is no longer kept: when its
-// /stripe/add expires, since the invocation cannot be delivered again after
-// that, and at the latest [SettledRetention] from now.
+// forgetAt is when a stripe settled at now is no longer kept. Two things
+// need its row until then. The /stripe/add can be delivered again until it
+// expires, for which the row is kept [SettledRetention] at most. And a put
+// can be concluded for as long as an upload address takes bytes, and is known
+// for a stripe's put by the row.
 func forgetAt(pending *pendingStripe, now time.Time) time.Time {
+	at := replayableUntil(pending, now)
+	if pending.expires.After(at) {
+		return pending.expires
+	}
+	return at
+}
+
+// replayableUntil is when the /stripe/add of a stripe settled at now can no
+// longer be answered again from its row.
+func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
 	latest := now.Add(SettledRetention)
 	added, err := container.Decode(pending.cause)
 	if err != nil {

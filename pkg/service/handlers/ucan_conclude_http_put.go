@@ -15,6 +15,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	blobregistry "github.com/fil-forge/sprue/pkg/store/blob_registry"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/errors"
@@ -53,6 +54,7 @@ func NewHTTPPutConcludeHandler(
 	nodeProvider piriclient.Provider,
 	agentStore agent.Store,
 	blobRegistry blobregistry.Store,
+	stripes stripe.Store,
 	stripePuts stripetask.PutRecorder,
 	logger *zap.Logger,
 ) ConclusionHandler {
@@ -69,25 +71,31 @@ func NewHTTPPutConcludeHandler(
 			log := log.With(zap.Int("puts", len(conclusions)))
 			log.Debug("handling conclude")
 
-			allocInvs, err := allocationsOf(ctx, agentStore, conclusions, log)
-			if err != nil {
-				return nil, err
-			}
-
 			// A put that filled a slot of a stripe is recorded against the
 			// stripe, whatever its outcome. Its piece is not a blob of the
 			// space: it is not accepted here and not listed in the space.
 			// The puts that complete a stripe are answered with its
 			// /stripe/accept receipt.
-			conclusions, stripes, err := recordStripePuts(ctx, stripePuts, allocInvs, conclusions, log)
+			conclusions, outcomes, err := recordStripePuts(ctx, stripes, stripePuts, conclusions, log)
 			if err != nil {
 				return nil, err
 			}
 			var invocations []ucan.Invocation
 			var receipts []ucan.Receipt
-			for _, outcome := range stripes {
+			for _, outcome := range outcomes {
 				invocations = append(invocations, outcome.Invocations()...)
 				receipts = append(receipts, outcome.Receipts()...)
+			}
+			if len(conclusions) == 0 {
+				if len(receipts) == 0 {
+					return nil, nil
+				}
+				return concludeResponse(invocations, receipts, log), nil
+			}
+
+			allocInvs, err := allocationsOf(ctx, agentStore, conclusions, log)
+			if err != nil {
+				return nil, err
 			}
 
 			// A failed /http/put means the bytes never landed, so there is
@@ -174,56 +182,55 @@ func allocationsOf(ctx context.Context, agentStore agent.Store, conclusions []Co
 	return allocInvs, nil
 }
 
-// recordStripePuts records the conclusions whose allocations are pieces of a
-// stripe, one task for each stripe. It returns the conclusions that are left,
-// which are the puts of blobs, and the outcome of each stripe these puts
+// recordStripePuts records the conclusions of puts that filled a slot of a
+// pending stripe, one task for each stripe. It returns the conclusions that
+// are not for a stripe's slot, and the outcome of each stripe these puts
 // completed.
 //
-// A put that failed, or that reports no digest of the allocation's hash
-// function, is recorded as failed, so the stripe can be given up on. Each
-// report carries its receipt, which the stripe checks against the put it
-// issued for the slot.
-func recordStripePuts(ctx context.Context, recorder stripetask.PutRecorder, allocInvs map[cid.Cid]ucan.Invocation, conclusions []Conclusion, log *zap.Logger) ([]Conclusion, []ucan.Container, error) {
+// The stripe store says which puts are for a slot, by the allocation each put
+// sends to. A put for a stripe that is settled has nothing to fill and is
+// dropped: its piece is not a blob of the space. Each report carries its receipt, which the stripe checks against
+// the put it issued for the slot.
+func recordStripePuts(ctx context.Context, stripes stripe.Store, recorder stripetask.PutRecorder, conclusions []Conclusion, log *zap.Logger) ([]Conclusion, []ucan.Container, error) {
+	allocTasks := make([]cid.Cid, len(conclusions))
+	for i, conclusion := range conclusions {
+		task, err := putDestination(conclusion.Invocation)
+		if err != nil {
+			log.Error("failed to unmarshal HTTP PUT arguments",
+				zap.Stringer("ran", conclusion.Receipt.Ran()), zap.Error(err))
+			return nil, nil, err
+		}
+		allocTasks[i] = task
+	}
+	slots, err := stripes.Slots(ctx, allocTasks)
+	if err != nil {
+		log.Error("failed to find the stripe slots of concluded puts", zap.Error(err))
+		return nil, nil, fmt.Errorf("finding stripe slots: %w", err)
+	}
+
 	var adds []cid.Cid
 	byAdd := map[cid.Cid][]stripetask.Put{}
-	blobs := make([]Conclusion, 0, len(conclusions))
-	for _, conclusion := range conclusions {
-		// The destination was decoded once already, by allocationsOf.
-		allocTask, _ := putDestination(conclusion.Invocation)
-		allocInv, ok := allocInvs[allocTask]
+	rest := make([]Conclusion, 0, len(conclusions))
+	for i, conclusion := range conclusions {
+		slot, ok := slots[allocTasks[i]]
 		if !ok {
-			blobs = append(blobs, conclusion)
+			rest = append(rest, conclusion)
 			continue
 		}
-		slot, ok := stripetask.SlotOf(allocInv)
-		if !ok {
-			blobs = append(blobs, conclusion)
+		if slot.Settled {
+			log.Warn("skipping conclusion of a put for a stripe that is settled",
+				zap.Stringer("ran", conclusion.Receipt.Ran()))
 			continue
-		}
-		log := log.With(zap.Stringer("ran", conclusion.Receipt.Ran()), zap.Uint64("slot", slot))
-
-		var allocArgs blobcmds.AllocateArguments
-		if err := allocArgs.UnmarshalCBOR(bytes.NewReader(allocInv.ArgumentsBytes())); err != nil {
-			log.Error("failed to unmarshal allocate arguments", zap.Error(err))
-			return nil, nil, fmt.Errorf("unmarshaling allocate arguments: %w", err)
 		}
 		encoded, err := receipt.Encode(conclusion.Receipt)
 		if err != nil {
 			log.Error("failed to encode put receipt", zap.Error(err))
 			return nil, nil, fmt.Errorf("encoding put receipt: %w", err)
 		}
-		put := stripetask.Put{Slot: slot, Receipt: encoded}
-		if conclusion.Receipt.Out().IsErr() {
-			log.Warn("put of a stripe piece failed")
-		} else if digest, err := putDigest(conclusion.Receipt, allocArgs.Blob.DigestCode()); err != nil {
-			log.Warn("put of a stripe piece reports no usable digest", zap.Error(err))
-		} else {
-			put.Digest = digest
+		if _, seen := byAdd[slot.Task]; !seen {
+			adds = append(adds, slot.Task)
 		}
-		if _, seen := byAdd[allocArgs.Cause]; !seen {
-			adds = append(adds, allocArgs.Cause)
-		}
-		byAdd[allocArgs.Cause] = append(byAdd[allocArgs.Cause], put)
+		byAdd[slot.Task] = append(byAdd[slot.Task], stripetask.Put{Slot: slot.Slot, Receipt: encoded})
 	}
 
 	var outcomes []ucan.Container
@@ -237,7 +244,7 @@ func recordStripePuts(ctx context.Context, recorder stripetask.PutRecorder, allo
 			outcomes = append(outcomes, outcome)
 		}
 	}
-	return blobs, outcomes, nil
+	return rest, outcomes, nil
 }
 
 // resolveAllocations turns each delivered put receipt into the allocation it
