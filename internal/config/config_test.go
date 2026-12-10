@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -89,6 +90,22 @@ func TestLoadEmptyEnvOverridesDefault(t *testing.T) {
 	cfg, err := Load(emptyConfigFile(t))
 	assert.NoError(t, err)
 	assert.Equal(t, "", cfg.Indexer.Endpoint)
+}
+
+func TestLoadPostgresTaskWorkers(t *testing.T) {
+	cfg, err := Load(emptyConfigFile(t))
+	assert.NoError(t, err)
+	assert.Equal(t, TaskWorkersConfig{
+		Stripe:         taskqueue.DefaultStripeWorkers,
+		SpaceStripe:    taskqueue.DefaultSpaceStripeWorkers,
+		SpaceNodePiece: taskqueue.DefaultSpaceNodePieceWorkers,
+	}, cfg.Storage.Postgres.TaskWorkers)
+
+	t.Setenv("SPRUE_STORAGE_POSTGRES_TASK_WORKERS_SPACE_STRIPE", "32")
+	cfg, err = Load(emptyConfigFile(t))
+	assert.NoError(t, err)
+	assert.Equal(t, 32, cfg.Storage.Postgres.TaskWorkers.SpaceStripe)
+	assert.Equal(t, taskqueue.DefaultStripeWorkers, cfg.Storage.Postgres.TaskWorkers.Stripe)
 }
 
 func TestLoadPostgresMaxConnsDefaultsTo20(t *testing.T) {

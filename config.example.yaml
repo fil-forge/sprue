@@ -81,6 +81,12 @@ storage:
     min_conns: 0
     # Set to true to skip goose migrations at startup (they run by default).
     skip_migrations: false
+    # How many tasks of each durable task queue this instance runs at once.
+    # See docs/task-queues.md.
+    task_workers:
+      stripe: 4
+      space_stripe: 8
+      space_node_piece: 16
 
   # S3-compatible storage used by the postgres backend for blob payloads
   # (agent messages and delegation archives).

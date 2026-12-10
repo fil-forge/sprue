@@ -15,9 +15,9 @@ import (
 // has no link until every piece has a digest.
 const Stripe = "queue-stripe"
 
-// stripeWorkers is how many pending stripes' async tasks one instance runs
-// at once.
-const stripeWorkers = 4
+// DefaultStripeWorkers is how many pending stripes' async tasks one instance
+// runs at once, unless configured.
+const DefaultStripeWorkers = 4
 
 // StripeSubject is the subject on [Stripe] of the stripe that the /stripe/add
 // task add allocated.
@@ -30,9 +30,10 @@ func StripeSubject(add cid.Cid) string {
 // at a time, on whichever instance takes it.
 const SpaceStripe = "queue-space-stripe"
 
-// spaceStripeWorkers is how many stripes' tasks one instance runs at once.
-// Each is a round trip to every storage node that holds a piece.
-const spaceStripeWorkers = 8
+// DefaultSpaceStripeWorkers is how many stripes' tasks one instance runs at
+// once, unless configured. Each is a round trip to every storage node that
+// holds a piece.
+const DefaultSpaceStripeWorkers = 8
 
 // SpaceStripeSubject is the subject of a stripe in a space on [SpaceStripe].
 func SpaceStripeSubject(space did.DID, stripe cid.Cid) string {
@@ -44,9 +45,9 @@ func SpaceStripeSubject(space did.DID, stripe cid.Cid) string {
 // so the release of a claim never overlaps anything else done with it.
 const SpaceNodePiece = "queue-space-node-piece"
 
-// spaceNodePieceWorkers is how many claims' tasks one instance runs at once.
-// Each is a round trip to one storage node.
-const spaceNodePieceWorkers = 16
+// DefaultSpaceNodePieceWorkers is how many claims' tasks one instance runs at
+// once, unless configured. Each is a round trip to one storage node.
+const DefaultSpaceNodePieceWorkers = 16
 
 // SpaceNodePieceSubject is the subject on [SpaceNodePiece] of the piece with digest
 // that provider holds for space.
@@ -54,12 +55,26 @@ func SpaceNodePieceSubject(space, provider did.DID, digest multihash.Multihash) 
 	return space.String() + "/" + provider.String() + "/" + digestutil.Format(digest)
 }
 
+// Workers is how many tasks of each queue one instance runs at once. A count
+// that is not positive is the queue's default.
+type Workers struct {
+	Stripe         int
+	SpaceStripe    int
+	SpaceNodePiece int
+}
+
 // Queues lists the queues in order: a task may run sync children only on the
 // queues after its own.
-func Queues() []taskrunner.QueueOptions {
+func Queues(workers Workers) []taskrunner.QueueOptions {
+	or := func(n, fallback int) int {
+		if n > 0 {
+			return n
+		}
+		return fallback
+	}
 	return []taskrunner.QueueOptions{
-		{Name: Stripe, Workers: stripeWorkers},
-		{Name: SpaceStripe, Workers: spaceStripeWorkers},
-		{Name: SpaceNodePiece, Workers: spaceNodePieceWorkers},
+		{Name: Stripe, Workers: or(workers.Stripe, DefaultStripeWorkers)},
+		{Name: SpaceStripe, Workers: or(workers.SpaceStripe, DefaultSpaceStripeWorkers)},
+		{Name: SpaceNodePiece, Workers: or(workers.SpaceNodePiece, DefaultSpaceNodePieceWorkers)},
 	}
 }

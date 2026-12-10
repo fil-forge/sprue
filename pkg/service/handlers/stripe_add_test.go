@@ -173,7 +173,7 @@ func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 	w.router, w.nodeProvider = router, nodeProvider
 
 	agentStore := flakyAgentStore{w.agentStore, w}
-	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(), Logger: logger})
+	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(taskqueue.Workers{}), Logger: logger})
 	require.NoError(t, err)
 	w.tasks, err = stripetask.New(runner, uploadService, router, nodeProvider, agentStore, w.blobReg, w.replicas, logger)
 	require.NoError(t, err)

@@ -209,7 +209,11 @@ const taskSchema = "public"
 func NewTaskRunner(lc fx.Lifecycle, cfg config.PostgresConfig, mdb *MigratedPool, logger *zap.Logger) (*taskrunner.Runner, error) {
 	runner, err := taskrunner.New(mdb.Pool, taskrunner.Options{
 		Schema: taskSchema,
-		Queues: taskqueue.Queues(),
+		Queues: taskqueue.Queues(taskqueue.Workers{
+			Stripe:         cfg.TaskWorkers.Stripe,
+			SpaceStripe:    cfg.TaskWorkers.SpaceStripe,
+			SpaceNodePiece: cfg.TaskWorkers.SpaceNodePiece,
+		}),
 		Logger: logger.Named("tasks"),
 	})
 	if err != nil {
