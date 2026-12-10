@@ -65,6 +65,9 @@ CREATE TABLE stripe_piece (
     PRIMARY KEY (space, stripe, slot),
     FOREIGN KEY (space, stripe) REFERENCES stripe (space, stripe) ON DELETE CASCADE
 );
+
+-- The stripes with a piece on a node, for repair when the node is lost.
+CREATE INDEX stripe_piece_provider ON stripe_piece (provider, space, stripe);
 -- +goose StatementEnd
 
 -- +goose Down
