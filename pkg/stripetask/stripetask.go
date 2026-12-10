@@ -19,6 +19,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
+	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/ipfs/go-cid"
@@ -40,7 +41,27 @@ const (
 	// it, and reports whether the space holds the stripe. It runs on
 	// [taskqueue.SpaceStripe], only as the child of another task.
 	ActionHold = "hold"
+	// ActionRemove removes a stripe from a space and queues the release of
+	// its pieces. It runs on [taskqueue.SpaceStripe], so it never runs while
+	// the same stripe is being accepted in the space.
+	ActionRemove = "remove"
+	// ActionRelease asks a storage node to release a space's claim on a
+	// piece of a stripe that was removed. It runs on [taskqueue.SpacePiece].
+	ActionRelease = "release"
 )
+
+// releaseRetry is tried when a storage node cannot be reached. A node checks
+// that the /stripe/remove invocation it is shown is still valid, and an
+// invocation is valid for 30 seconds unless its issuer says otherwise, so
+// later attempts would be refused. A retry holds the subject: a failed
+// attempt may already have released the claim.
+var releaseRetry = taskrunner.RetryPolicy{
+	First:        time.Second,
+	Max:          8 * time.Second,
+	Multiplier:   2,
+	Attempts:     6,
+	HoldsSubject: true,
+}
 
 // settleWait is how long the conclusion of a stripe's last put waits for the
 // stripe to be settled, to answer with its /stripe/accept receipt.
@@ -82,6 +103,15 @@ type Expirer interface {
 	ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error
 }
 
+// Remover removes the stripes a space holds.
+type Remover interface {
+	// Remove removes a stripe from a space, and queues the release of each
+	// piece's claim on its storage node. cause is the /stripe/remove
+	// invocation, which the nodes are shown with proofs, the delegations
+	// that prove it. Removing a stripe the space does not hold does nothing.
+	Remove(ctx context.Context, space did.DID, stripe cid.Cid, cause ucan.Invocation, proofs []ucan.Delegation) error
+}
+
 // Tasks runs the stripe tasks on a task runner.
 type Tasks struct {
 	runner *taskrunner.Runner
@@ -95,6 +125,7 @@ type Tasks struct {
 var (
 	_ PutRecorder = (*Tasks)(nil)
 	_ Expirer     = (*Tasks)(nil)
+	_ Remover     = (*Tasks)(nil)
 )
 
 // New registers the stripe tasks' handlers with runner, which must not have
@@ -110,7 +141,37 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	if err := runner.Handle(taskqueue.SpaceStripe, ActionHold, hold); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionHold, err)
 	}
+	if err := runner.Handle(taskqueue.SpaceStripe, ActionRemove, remove); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionRemove, err)
+	}
+	if err := runner.Handle(taskqueue.SpacePiece, ActionRelease, t.release, taskrunner.WithRetry(releaseRetry)); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpacePiece, ActionRelease, err)
+	}
 	return t, nil
+}
+
+func (t *Tasks) Remove(ctx context.Context, space did.DID, stripe cid.Cid, cause ucan.Invocation, proofs []ucan.Delegation) error {
+	encoded, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(cause),
+		container.WithDelegations(proofs...),
+	))
+	if err != nil {
+		return fmt.Errorf("encoding the cause: %w", err)
+	}
+	var args bytes.Buffer
+	if err := (&RemoveArgs{Space: space.String(), Stripe: stripe.String(), Cause: encoded}).MarshalCBOR(&args); err != nil {
+		return fmt.Errorf("encoding remove arguments: %w", err)
+	}
+	_, err = t.runner.Run(ctx, taskrunner.Spec{
+		Queue:   taskqueue.SpaceStripe,
+		Subject: taskqueue.SpaceStripeSubject(space, stripe),
+		Action:  ActionRemove,
+		Args:    args.Bytes(),
+	})
+	if err != nil {
+		return fmt.Errorf("removing stripe: %w", err)
+	}
+	return nil
 }
 
 func (t *Tasks) ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error {
@@ -255,6 +316,11 @@ func recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) 
 type Unavailable struct{}
 
 func (Unavailable) ExpireAt(context.Context, cid.Cid, time.Time) error { return ErrUnavailable }
+
+// Remove does nothing: a backend that cannot store a stripe holds none.
+func (Unavailable) Remove(context.Context, did.DID, cid.Cid, ucan.Invocation, []ucan.Delegation) error {
+	return nil
+}
 
 func (Unavailable) RecordPuts(context.Context, cid.Cid, []Put) (ucan.Container, error) {
 	return nil, ErrUnavailable
