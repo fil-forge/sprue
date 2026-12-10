@@ -11,6 +11,7 @@ import (
 	"github.com/fil-forge/sprue/internal/testutil"
 	"github.com/fil-forge/sprue/pkg/httpput"
 	"github.com/fil-forge/sprue/pkg/store/agent"
+	"github.com/fil-forge/sprue/pkg/store/replica"
 	"github.com/fil-forge/sprue/pkg/store/stripe"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
@@ -308,6 +309,38 @@ func TestStripeAccept(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, first, pending.Pieces[0].Digest)
 		require.False(t, pending.Pieces[0].Failed)
+	})
+
+	t.Run("drops a report that is not for the put issued for the slot", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		// A put of the caller's own, sending to the slot's allocation.
+		stranger := testutil.RandomIssuer(t)
+		forged := testutil.Must(httpcmds.Put.Invoke(stranger, stranger.DID(), &httpcmds.PutArguments{
+			Body:        add.slots[0].putArgs.Body,
+			Destination: add.slots[0].putArgs.Destination,
+		}))(t)
+		forgedRcpt := testutil.Must(receipt.IssueErr(stranger, forged.Task().Link(),
+			datamodel.Map{"name": "PutFailed", "message": "the upload failed"}))(t)
+
+		// The issued put, with a receipt signed by another key.
+		unsigned := testutil.Must(receipt.IssueErr(stranger, add.slots[1].putInv.Task().Link(),
+			datamodel.Map{"name": "PutFailed", "message": "the upload failed"}))(t)
+
+		meta, err := w.conclude.Handler(ctx, []Conclusion{
+			{Invocation: forged, Receipt: forgedRcpt},
+			{Invocation: add.slots[1].putInv, Receipt: unsigned},
+		})
+		require.NoError(t, err)
+		require.Nil(t, meta)
+		pending, err := w.stripes.GetPending(ctx, add.inv.Task().Link())
+		require.NoError(t, err)
+		for _, piece := range pending.Pieces {
+			require.False(t, piece.Failed, "a dropped report fails no slot")
+			require.Nil(t, piece.Digest)
+		}
+
+		w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{testutil.RandomMultihash(t), testutil.RandomMultihash(t), testutil.RandomMultihash(t)}))
 	})
 
 	t.Run("fails with PutFailed when a put failed or reports no usable digest", func(t *testing.T) {
@@ -619,5 +652,127 @@ func TestStripeReferences(t *testing.T) {
 		// The stripe's removal releases all three.
 		w.removeStripe(t, w.space, ok.Stripe)
 		w.awaitReleases(t, 3)
+	})
+	t.Run("leaves the claim a replica of a blob relies on", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		ok := w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+		// The blob's primary copy is on a node with no piece. Of its
+		// replicas, one that transferred and one that failed are on nodes
+		// with a piece.
+		w.registerBlob(t, testutil.RandomDID(t), digest)
+		live, failed := add.slots[0].provider, add.slots[1].provider
+		require.NoError(t, w.replicas.Add(ctx, w.space.DID(), digest, live, replica.Transferred, testutil.RandomCID(t)))
+		require.NoError(t, w.replicas.Add(ctx, w.space.DID(), digest, failed, replica.Failed, testutil.RandomCID(t)))
+
+		w.removeStripe(t, w.space, ok.Stripe)
+		released := w.awaitReleases(t, 2)
+		w.releasesDone(t, digest)
+		require.Empty(t, released[live], "the replica's node keeps its claim")
+		require.Len(t, released[failed], 1, "a replica that failed relies on nothing")
+		require.Len(t, w.releases(), 2)
+	})
+
+	t.Run("leaves every claim when the node of a blob cannot be told", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		ok := w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+		// The blob is listed, and the receipt of its add is not to be found.
+		require.NoError(t, w.blobReg.Register(ctx, w.space.DID(), blobcmds.Blob{Digest: digest, Size: 1024}, testutil.RandomCID(t)))
+
+		w.removeStripe(t, w.space, ok.Stripe)
+		w.releasesDone(t, digest)
+		require.Empty(t, w.releases())
+	})
+
+	// concludeAll concludes every put of a stripe in the background, each
+	// reporting digest, and returns what yields the response.
+	concludeAll := func(t *testing.T, w *stripePutWorld, add stripeAddResult, digest multihash.Multihash) func() ucan.Container {
+		t.Helper()
+		conclusions := make([]Conclusion, len(add.slots))
+		for slot := range add.slots {
+			conclusions[slot] = w.put(t, add, slot, digest)
+		}
+		var meta ucan.Container
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			meta, err = w.conclude.Handler(ctx, conclusions)
+		}()
+		return func() ucan.Container {
+			<-done
+			require.NoError(t, err)
+			return meta
+		}
+	}
+	// gateNodes holds every request for cmd at its node until the returned
+	// gate is closed, and signals entered for each one held.
+	gateNodes := func(w *stripePutWorld, cmd ucan.Command) (entered chan struct{}, gate chan struct{}) {
+		entered, gate = make(chan struct{}, 16), make(chan struct{})
+		for _, node := range w.nodes {
+			node.before = func(got ucan.Command) {
+				if got == cmd {
+					entered <- struct{}{}
+					<-gate
+				}
+			}
+		}
+		return entered, gate
+	}
+
+	t.Run("a release waits for an accept of the same piece to finish", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		first := store(t, w, 1024, digest)
+
+		// A second stripe with the same pieces is being accepted.
+		add := w.addStripe(t, stripecmds.Copies(3), 2048)
+		entered, gate := gateNodes(w, blobcmds.Accept.Command)
+		response := concludeAll(t, w, add, digest)
+		<-entered
+
+		// The first stripe is removed meanwhile. Its releases wait: run now,
+		// they would find no other stripe and release the claims the second
+		// stripe is about to rely on.
+		w.removeStripe(t, w.space, first.Stripe)
+		require.Never(t, func() bool { return len(w.releases()) > 0 }, 500*time.Millisecond, 20*time.Millisecond)
+
+		close(gate)
+		second := w.accepted(t, add, response())
+		w.releasesDone(t, digest)
+		require.Empty(t, w.releases(), "the second stripe relies on every claim")
+		_, err := w.stripes.Get(ctx, w.space.DID(), second.Stripe)
+		require.NoError(t, err)
+	})
+
+	t.Run("an accept waits for a release of the same piece to finish", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		first := store(t, w, 1024, digest)
+		require.Equal(t, 3, w.accepts())
+
+		// The first stripe is removed, and its releases are at their nodes.
+		entered, gate := gateNodes(w, blobcmds.Release.Command)
+		w.removeStripe(t, w.space, first.Stripe)
+		<-entered
+
+		// A second stripe with the same pieces has its puts concluded
+		// meanwhile. No node is asked to accept: an accept now could be
+		// undone by the release that is still in flight.
+		add := w.addStripe(t, stripecmds.Copies(3), 2048)
+		response := concludeAll(t, w, add, digest)
+		require.Never(t, func() bool { return w.accepts() > 3 }, 500*time.Millisecond, 20*time.Millisecond)
+
+		close(gate)
+		second := w.accepted(t, add, response())
+		require.Equal(t, 6, w.accepts())
+		for _, rels := range w.awaitReleases(t, 3) {
+			require.Len(t, rels, 1, "only the first stripe's claim was released, before the accept")
+		}
+		_, err := w.stripes.Get(ctx, w.space.DID(), second.Stripe)
+		require.NoError(t, err)
 	})
 }

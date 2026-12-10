@@ -42,6 +42,7 @@ import (
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/ipfs/go-cid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
@@ -63,6 +64,8 @@ type stripeWorld struct {
 	nodeProvider piriclient.Provider
 	blobReg      *blob_registry.Store
 	replicas     *replica_store.Store
+	// pool is the Postgres the stripe tables and task queues are in.
+	pool *pgxpool.Pool
 	// runner runs tasks, the stripe tasks.
 	runner *taskrunner.Runner
 	tasks  *stripetask.Tasks
@@ -103,6 +106,7 @@ func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 		space:         testutil.RandomIssuer(t),
 		unrouted:      testutil.RandomIssuer(t),
 		agentStore:    agent_store.New(),
+		pool:          pool,
 		stripes:       pgstripe.New(pool),
 		blobReg:       blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
 		replicas:      replica_store.New(),
@@ -377,6 +381,19 @@ func TestStripeAdd(t *testing.T) {
 		require.Equal(t, blobcmds.UnsupportedDigestCodeErrorName, failureName(t, add.receipt))
 	})
 
+	t.Run("reports no node to spare when a node fails without refusing the digest code", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 1)
+		first := true
+		for _, node := range w.nodes {
+			// One node fails for a reason of its own, which says nothing
+			// about the digest code.
+			node.refuse, node.unsupported = first, !first
+			first = false
+		}
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		require.Equal(t, routing.CandidateUnavailableErrorName, failureName(t, add.receipt))
+	})
+
 	t.Run("reports no node to spare when one node supports the digest code and another does not", func(t *testing.T) {
 		w := newStripeWorld(t, 3, 1)
 		for _, node := range w.nodes {
@@ -412,6 +429,85 @@ func TestStripeAdd(t *testing.T) {
 		for _, slot := range add.slots {
 			require.NotEqual(t, lost, slot.provider)
 		}
+	})
+
+	t.Run("reports no node to spare when the one allocation made could not be recorded", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 1)
+		// One node supports the digest code, and its allocation is lost.
+		var supports *digestlessPiri
+		for _, node := range w.nodes {
+			if supports == nil {
+				supports = node
+				continue
+			}
+			node.unsupported = true
+		}
+		w.failWrite = func(msg ucan.Container) bool {
+			for _, inv := range msg.Invocations() {
+				if inv.Command() == blobcmds.Allocate.Command {
+					return true
+				}
+			}
+			return false
+		}
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		require.Equal(t, routing.CandidateUnavailableErrorName, failureName(t, add.receipt),
+			"a node took the piece, so the digest code is supported")
+		require.Len(t, supports.Rejects(), 1)
+	})
+
+	t.Run("rejects an allocation that has no address to send to", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 1)
+		var addressless *digestlessPiri
+		for _, node := range w.nodes {
+			node.noAddress = true
+			addressless = node
+			break
+		}
+		add := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		require.Equal(t, routing.CandidateUnavailableErrorName, failureName(t, add.receipt))
+		require.Len(t, addressless.Allocates(), 1)
+		require.Len(t, addressless.Rejects(), 1, "the node is told to drop the allocation that cannot be used")
+	})
+
+	t.Run("does not run an add later whose caller gave up waiting for its turn", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 2)
+		// The first delivery holds the stripe's turn while its nodes answer.
+		entered, gate := make(chan struct{}, 16), make(chan struct{})
+		for _, node := range w.nodes {
+			node.before = func(cmd ucan.Command) {
+				if cmd == blobcmds.Allocate.Command {
+					entered <- struct{}{}
+					<-gate
+				}
+			}
+		}
+		inv := w.invoke(t, w.space.DID(), &stripecmds.AddArguments{
+			Scheme: stripecmds.ReedSolomon(2, 1, 4), Size: 10, DigestCode: multihash.SHA2_256,
+		})
+		var first stripeAddResult
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			first = w.send(t, inv)
+		}()
+		<-entered
+
+		// The second delivery gives up while it waits.
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		res := testutil.Must(execution.NewResponse(inv.Task().Link(), execution.WithIssuer(w.uploadService)))(t)
+		_ = w.add.Handler([]execution.Batch{{Request: execution.NewRequest(ctx, inv), Response: res}})
+		require.Error(t, ctx.Err())
+
+		var cancelled int
+		require.NoError(t, w.pool.QueryRow(t.Context(), `SELECT count(*) FROM `+taskrunner.TasksTable("public", taskqueue.Stripe)+
+			` WHERE action = $1 AND state = 'cancelled'`, stripetask.ActionAllocate).Scan(&cancelled))
+		require.Equal(t, 1, cancelled, "the add that was given up on is cancelled")
+
+		close(gate)
+		<-done
+		require.Len(t, first.slots, 3)
 	})
 
 	t.Run("answers a repeated add with its first result", func(t *testing.T) {

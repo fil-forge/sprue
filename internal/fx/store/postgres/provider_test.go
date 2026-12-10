@@ -118,14 +118,20 @@ func TestTaskRunnerRunsWithTheApp(t *testing.T) {
 	}
 	lc.RequireStart()
 
-	got, err := runner.Run(t.Context(), taskrunner.Spec{
+	// Submitted and waited for, so that a worker of the app runs it: a task
+	// run directly would run in this goroutine, workers or no workers.
+	id, err := runner.Submit(t.Context(), taskrunner.Spec{
 		Queue:   taskqueue.SpaceStripe,
 		Subject: taskqueue.SpaceStripeSubject(testutil.RandomDID(t), testutil.RandomCID(t)),
 		Action:  "echo",
 		Args:    []byte("hello"),
 	})
 	if err != nil {
-		t.Fatalf("running a task: %v", err)
+		t.Fatalf("submitting a task: %v", err)
+	}
+	got, err := runner.Wait(t.Context(), taskqueue.SpaceStripe, id)
+	if err != nil {
+		t.Fatalf("waiting for a task: %v", err)
 	}
 	if string(got) != "hello" {
 		t.Errorf("task result = %q, want %q", got, "hello")

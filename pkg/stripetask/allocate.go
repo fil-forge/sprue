@@ -26,8 +26,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// maxCopies is the most copies a copies stripe may have, so that no stripe
-// has more slots than a Reed-Solomon stripe can.
+// maxCopies is the largest number of copies the copies scheme allows, so that
+// no stripe has more slots than a Reed-Solomon stripe can.
 const maxCopies = erasure.MaxSlots
 
 // Pieces checks the arguments of a /stripe/add and returns the piece
@@ -143,10 +143,12 @@ func allocateSlots(
 ) ([]allocatedSlot, error) {
 	slots := make([]*allocatedSlot, len(pieces))
 	var exclusions []did.DID
-	// unsupported records that a node refused the digest code, and allocated
-	// that a node took a piece. Once the nodes run out, the refusal is the
-	// answer only if no node showed it supports the code.
-	unsupported, allocated := false, false
+	// unsupported records that a node refused the digest code, allocated
+	// that a node took a piece, and other that a node failed in some other
+	// way. Once the nodes run out, the refusal is the answer only if every
+	// node that answered gave it: a node that failed otherwise may support
+	// the code.
+	unsupported, allocated, other := false, false, false
 	for {
 		var missing []int
 		var placed []did.DID
@@ -171,7 +173,7 @@ func allocateSlots(
 				}
 			}
 			rejectSlots(ctx, nodeProvider, agentStore, made, log)
-			if unsupported && !allocated && errors.Is(err, routing.ErrCandidateUnavailable) {
+			if unsupported && !allocated && !other && errors.Is(err, routing.ErrCandidateUnavailable) {
 				log.Warn("no storage node supports the digest code")
 				return nil, blobcmds.ErrUnsupportedDigestCode
 			}
@@ -187,14 +189,21 @@ func allocateSlots(
 		}
 		wg.Wait()
 		for j, i := range missing {
-			if errs[j] == nil {
+			// A node that made an allocation supports the digest code,
+			// whether or not the allocation could be used.
+			var unusable *unusableError
+			if errs[j] == nil || errors.As(errs[j], &unusable) {
 				allocated = true
+			}
+			if errs[j] == nil {
 				continue
 			}
 			log.Warn("failed to allocate stripe piece",
 				zap.Int("slot", i), zap.Stringer("candidate", nodes[j].ID), zap.Error(errs[j]))
 			if hasName(errs[j], blobcmds.UnsupportedDigestCodeErrorName) {
 				unsupported = true
+			} else {
+				other = true
 			}
 			slots[i] = nil
 			exclusions = append(exclusions, nodes[j].ID)
@@ -208,8 +217,17 @@ func allocateSlots(
 	return out, nil
 }
 
+// unusableError is the failure of an allocation that its storage node made
+// and that cannot be used. The node has been asked to drop it.
+type unusableError struct{ err error }
+
+func (e *unusableError) Error() string { return e.err.Error() }
+func (e *unusableError) Unwrap() error { return e.err }
+
 // allocateSlot allocates one piece on a storage node and records the
-// exchanged invocation and receipt in the agent store.
+// exchanged invocation and receipt in the agent store. An allocation the
+// node made that cannot be used is rejected, and the error is an
+// [unusableError].
 func allocateSlot(
 	ctx context.Context,
 	nodeProvider piriclient.Provider,
@@ -242,15 +260,16 @@ func allocateSlot(
 	if err != nil {
 		return nil, err
 	}
+	made := allocatedSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}
 	// A piece is always sent: the node cannot hold bytes it has no digest for.
 	if ok.Address == nil {
-		return nil, fmt.Errorf("allocation has no address to send the piece to")
+		rejectSlots(ctx, nodeProvider, agentStore, []allocatedSlot{made}, log)
+		return nil, &unusableError{fmt.Errorf("allocation has no address to send the piece to")}
 	}
-	made := allocatedSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}
 	if err := writeMessage(ctx, agentStore, []ucan.Invocation{inv}, []ucan.Receipt{rcpt}); err != nil {
 		// The node made the allocation, and nothing else will know of it.
 		rejectSlots(ctx, nodeProvider, agentStore, []allocatedSlot{made}, log)
-		return nil, fmt.Errorf("writing agent message: %w", err)
+		return nil, &unusableError{fmt.Errorf("writing agent message: %w", err)}
 	}
 	return &made, nil
 }
