@@ -447,7 +447,7 @@ func TestStripeAccept(t *testing.T) {
 		}
 	})
 
-	t.Run("releases what was accepted when a node stays out of reach until the deadline", func(t *testing.T) {
+	t.Run("fails with PieceNotAccepted, and releases what was accepted, when a node stays out of reach", func(t *testing.T) {
 		w := newStripePutWorld(t, 3)
 		add := w.addStripe(t, stripecmds.Copies(3), 1024)
 		down := w.nodes[add.slots[2].provider]
@@ -468,17 +468,24 @@ func TestStripeAccept(t *testing.T) {
 		_, err = w.stripes.GetPending(ctx, add.inv.Task().Link())
 		require.NoError(t, err)
 
-		// The deadline passes, and every attempt to settle is brought
-		// forward until the stripe is given up on.
+		// Every attempt of the task the puts caused is brought forward
+		// until the stripe is given up on, well before its deadline. The
+		// older task on the subject is the deadline, which is left to its
+		// own time.
 		subject := taskqueue.StripeSubject(add.inv.Task().Link())
+		var due map[string][]taskrunner.TaskID
+		require.Eventually(t, func() bool {
+			due, err = w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionAccept)
+			require.NoError(t, err)
+			return len(due[subject]) == 2
+		}, 10*time.Second, 50*time.Millisecond, "the deadline and the task the puts caused")
 		var rcpt ucan.Receipt
 		require.Eventually(t, func() bool {
-			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionAccept)
-			require.NoError(t, err)
+			require.NoError(t, w.runner.ExpediteTasks(ctx, taskqueue.Stripe, due[subject][1]))
 			rcpt, err = w.agentStore.GetReceipt(ctx, add.accInv.Task().Link())
 			return err == nil
 		}, 60*time.Second, 100*time.Millisecond, "the stripe is given up on")
-		require.Equal(t, stripecmds.StripeExpiredErrorName,
+		require.Equal(t, stripecmds.PieceNotAcceptedErrorName,
 			w.refused(t, add, container.New(container.WithReceipts(rcpt))))
 
 		// Every node is asked to release the piece, the two that accepted
