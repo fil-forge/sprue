@@ -85,7 +85,8 @@ func NewStripeAddHandler(provisioningSvc *provisioning.Service, agentStore agent
 			// The stripe is allocated in its turn on the stripe's queue, so
 			// the same invocation delivered again, even at the same moment,
 			// finds the allocations of the first.
-			alloc, err := allocator.Allocate(ctx, cause, space, args)
+			proofs := containerDelegations(req.Metadata(), req.Invocation().Proofs())
+			alloc, err := allocator.Allocate(ctx, req.Invocation(), proofs, space, args)
 			if err != nil {
 				for _, failure := range []error{
 					routing.ErrNoRoutingPolicy,
@@ -113,7 +114,7 @@ func NewStripeAddHandler(provisioningSvc *provisioning.Service, agentStore agent
 
 // replayStripeAdd answers a /stripe/add with the result of an add that
 // already ran: addRcpt's result, and for a success the /stripe/accept task
-// it promises with the put and allocate tasks of every slot. The receipts of
+// it promises with the accept, put and allocate tasks of every slot. The receipts of
 // the puts and of the accept are included when they exist.
 func replayStripeAdd(ctx context.Context, agentStore agent.Store, addRcpt ucan.Receipt, res *binding.Response[*stripecmds.AddOK], log *zap.Logger) error {
 	o, x := addRcpt.Out().Unpack()
@@ -151,8 +152,19 @@ func replayStripeAddOK(ctx context.Context, agentStore agent.Store, addOK *strip
 	// The receipts the client may not have yet: its own puts are included so
 	// the reply is whole, and the accept's once the task has run.
 	optional := []cid.Cid{addOK.Site.Task}
-	for slot, put := range accArgs.Put {
+	for slot, accept := range accArgs.Accept {
 		log := log.With(zap.Int("slot", slot))
+		slotInv, err := agentStore.GetInvocation(ctx, accept.Task)
+		if err != nil {
+			log.Error("failed to get invocation for the slot's accept", zap.Error(err))
+			return fmt.Errorf("getting invocation for the slot's accept: %w", err)
+		}
+		var slotArgs blobcmds.AcceptArguments
+		if err := slotArgs.UnmarshalCBOR(bytes.NewReader(slotInv.ArgumentsBytes())); err != nil {
+			log.Error("failed to unmarshal the slot's accept arguments", zap.Error(err))
+			return fmt.Errorf("unmarshaling the slot's accept arguments: %w", err)
+		}
+		put := slotArgs.Put
 		putInv, err := agentStore.GetInvocation(ctx, put.Task)
 		if err != nil {
 			log.Error("failed to get invocation for HTTP PUT", zap.Error(err))
@@ -173,7 +185,7 @@ func replayStripeAddOK(ctx context.Context, agentStore agent.Store, addOK *strip
 			log.Error("failed to get receipt for allocation", zap.Error(err))
 			return fmt.Errorf("getting receipt for allocation: %w", err)
 		}
-		invs = append(invs, allocInv, putInv)
+		invs = append(invs, allocInv, putInv, slotInv)
 		rcpts = append(rcpts, allocRcpt)
 		optional = append(optional, put.Task)
 	}

@@ -46,10 +46,13 @@ type ReleaseArgs struct {
 	Space    string `cborgen:"space"`
 	Provider string `cborgen:"provider"`
 	Digest   []byte `cborgen:"digest"`
-	// Record is the record of the stripe that was removed.
+	// Record is the record of the stripe that was removed. A stripe that
+	// failed has none.
 	Record []byte `cborgen:"record"`
-	// Cause is the /stripe/remove invocation and the delegations that prove
-	// it, as an encoded container.
+	// Cause is what the node is shown, as an encoded container: the
+	// /stripe/remove invocation and the delegations that prove it, or the
+	// /stripe/accept invocation of a stripe that failed with its receipt,
+	// and the stripe's /stripe/add with the delegations that prove it.
 	Cause []byte `cborgen:"cause"`
 }
 
@@ -65,6 +68,9 @@ type AllocateArgs struct {
 	Space string `cborgen:"space"`
 	// Arguments are the encoded arguments of the /stripe/add.
 	Arguments []byte `cborgen:"arguments"`
+	// Cause is the /stripe/add invocation and the delegations that prove
+	// it, as an encoded container.
+	Cause []byte `cborgen:"cause"`
 }
 
 // AllocateResult is the result of the [ActionAllocate] task.

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 
@@ -393,7 +394,82 @@ func TestStripeAccept(t *testing.T) {
 				record := testutil.Must(stripecmds.RecordFor(stripecmds.Copies(3), 1024, []multihash.Multihash{digest, digest, digest}))(t)
 				_, err := w.stripes.Get(ctx, w.space.DID(), testutil.Must(record.Link())(t))
 				require.ErrorIs(t, err, stripe.ErrStripeNotFound)
+
+				// Every node is asked to release the piece, and shown that
+				// the stripe failed: its accept task, which names the accept
+				// that made the node's claim, and the failure receipt. It is
+				// shown the space's add too, which its allocation names.
+				named := map[cid.Cid]bool{}
+				for _, accept := range add.accArgs.Accept {
+					named[accept.Task] = true
+				}
+				for node, rels := range w.awaitReleases(t, 3) {
+					require.Len(t, rels, 1)
+					rel := rels[0]
+					require.Equal(t, w.space.DID(), rel.args.Space)
+					require.Equal(t, digest, rel.args.Digest)
+					require.Equal(t, add.accInv.Task().Link(), rel.args.Cause)
+					require.NotNil(t, rel.cause, "the request carries the stripe accept")
+					require.Equal(t, stripecmds.Accept.Command, rel.cause.Command())
+					require.NotNil(t, rel.receipt, "the request carries the receipt of the stripe accept")
+					require.True(t, rel.receipt.Out().IsErr())
+					require.Equal(t, w.uploadService.DID(), rel.receipt.Issuer())
+					require.Empty(t, rel.record)
+					require.NotNil(t, rel.add, "the request carries the stripe add the piece was allocated for")
+					require.Equal(t, add.inv.Link(), rel.add.Link())
+					for _, accept := range w.nodes[node].Accepts() {
+						require.True(t, named[accept.task], "the stripe accept names the task the node accepted with")
+					}
+				}
 			})
+		}
+	})
+
+	t.Run("releases what was accepted when a node stays out of reach until the deadline", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		down := w.nodes[add.slots[2].provider]
+		down.unavailable.Store(1 << 20)
+		digest := testutil.RandomMultihash(t)
+
+		// The other two nodes accept, and the stripe stays pending. The
+		// conclusion does not wait for it.
+		conclusions := make([]Conclusion, 3)
+		for slot := range conclusions {
+			conclusions[slot] = w.put(t, add, slot, digest)
+		}
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		meta, err := w.conclude.Handler(short, conclusions)
+		require.NoError(t, err)
+		require.Nil(t, meta)
+		_, err = w.stripes.GetPending(ctx, add.inv.Task().Link())
+		require.NoError(t, err)
+
+		// The deadline passes, and every attempt to settle is brought
+		// forward until the stripe is given up on.
+		subject := taskqueue.StripeSubject(add.inv.Task().Link())
+		var rcpt ucan.Receipt
+		require.Eventually(t, func() bool {
+			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionSettle)
+			require.NoError(t, err)
+			rcpt, err = w.agentStore.GetReceipt(ctx, add.accInv.Task().Link())
+			return err == nil
+		}, 60*time.Second, 100*time.Millisecond, "the stripe is given up on")
+		require.Equal(t, stripecmds.StripeExpiredErrorName,
+			w.refused(t, add, container.New(container.WithReceipts(rcpt))))
+
+		// Every node is asked to release the piece, the two that accepted
+		// and the one that may have, and shown the failure.
+		down.unavailable.Store(0)
+		for _, rels := range w.awaitReleases(t, 3) {
+			require.Len(t, rels, 1)
+			rel := rels[0]
+			require.Equal(t, digest, rel.args.Digest)
+			require.Equal(t, add.accInv.Task().Link(), rel.args.Cause)
+			require.NotNil(t, rel.receipt, "the request carries the receipt of the stripe accept")
+			require.Equal(t, rcpt.Link(), rel.receipt.Link())
+			require.NotNil(t, rel.add, "the request carries the stripe add the piece was allocated for")
 		}
 	})
 
@@ -772,6 +848,30 @@ func TestStripeReferences(t *testing.T) {
 		for _, rels := range w.awaitReleases(t, 3) {
 			require.Len(t, rels, 1, "only the first stripe's claim was released, before the accept")
 		}
+		_, err := w.stripes.Get(ctx, w.space.DID(), second.Stripe)
+		require.NoError(t, err)
+	})
+
+	t.Run("leaves a claim a stripe that is being accepted relies on", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		digest := testutil.RandomMultihash(t)
+		first := store(t, w, 1024, digest)
+
+		// A second stripe with the same pieces is part accepted: one of its
+		// nodes cannot be reached, and is tried again later.
+		add := w.addStripe(t, stripecmds.Copies(3), 2048)
+		w.nodes[add.slots[2].provider].unavailable.Store(2)
+		response := concludeAll(t, w, add, digest)
+		require.Eventually(t, func() bool { return w.accepts() > 3 }, 10*time.Second, 10*time.Millisecond)
+
+		// The first stripe is removed between the attempts. Its releases
+		// run, and leave the claims the second stripe's nodes accepted for.
+		w.removeStripe(t, w.space, first.Stripe)
+		w.releasesDone(t, digest)
+		require.Empty(t, w.releases())
+
+		second := w.accepted(t, add, response())
+		require.Empty(t, w.releases())
 		_, err := w.stripes.Get(ctx, w.space.DID(), second.Stripe)
 		require.NoError(t, err)
 	})

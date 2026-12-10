@@ -68,16 +68,26 @@ type Allocator interface {
 	// A stripe that cannot be placed fails with the error that says why:
 	// [routing.ErrNoRoutingPolicy], [routing.ErrInsufficientFailureDomains],
 	// [routing.ErrCandidateUnavailable] or [blobcmds.ErrUnsupportedDigestCode].
-	Allocate(ctx context.Context, add cid.Cid, space did.DID, args *stripecmds.AddArguments) (Allocation, error)
+	Allocate(ctx context.Context, add ucan.Invocation, proofs []ucan.Delegation, space did.DID, args *stripecmds.AddArguments) (Allocation, error)
 }
 
-func (t *Tasks) Allocate(ctx context.Context, add cid.Cid, space did.DID, args *stripecmds.AddArguments) (Allocation, error) {
+func (t *Tasks) Allocate(ctx context.Context, inv ucan.Invocation, proofs []ucan.Delegation, space did.DID, args *stripecmds.AddArguments) (Allocation, error) {
+	add := inv.Task().Link()
 	var arguments bytes.Buffer
 	if err := args.MarshalCBOR(&arguments); err != nil {
 		return Allocation{}, fmt.Errorf("encoding stripe add arguments: %w", err)
 	}
+	// A node asked to release a piece of the stripe, should it fail, is
+	// shown that the space asked for the stripe.
+	cause, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(inv),
+		container.WithDelegations(proofs...),
+	))
+	if err != nil {
+		return Allocation{}, fmt.Errorf("encoding the cause: %w", err)
+	}
 	var taskArgs bytes.Buffer
-	if err := (&AllocateArgs{Space: space.String(), Arguments: arguments.Bytes()}).MarshalCBOR(&taskArgs); err != nil {
+	if err := (&AllocateArgs{Space: space.String(), Arguments: arguments.Bytes(), Cause: cause}).MarshalCBOR(&taskArgs); err != nil {
 		return Allocation{}, fmt.Errorf("encoding allocate arguments: %w", err)
 	}
 	// The add does not start once its caller's own deadline has passed.
@@ -182,7 +192,7 @@ func (t *Tasks) allocate(ctx context.Context, ex *taskrunner.Exec, task taskrunn
 		return nil, fmt.Errorf("allocating stripe: %w", err)
 	}
 	// From here a failure leaves the allocations without a stripe.
-	result, err := t.storePending(ctx, ex, task.Subject, add, space, &addArgs, pieces, slots)
+	result, err := t.storePending(ctx, ex, task.Subject, add, args.Cause, space, &addArgs, pieces, slots)
 	if err != nil {
 		rejectSlots(ctx, t.nodes, t.agent, slots, log)
 		return nil, err
@@ -198,6 +208,7 @@ func (t *Tasks) storePending(
 	ex *taskrunner.Exec,
 	subject string,
 	add cid.Cid,
+	cause []byte,
 	space did.DID,
 	args *stripecmds.AddArguments,
 	pieces []blobcmds.BlobSpec,
@@ -206,22 +217,31 @@ func (t *Tasks) storePending(
 	var expires int64
 	var issued, invs []ucan.Invocation
 	var rcpts []ucan.Receipt
-	puts := make([]promise.AwaitOK, 0, len(slots))
+	accepts := make([]promise.AwaitOK, 0, len(slots))
 	for i, slot := range slots {
 		putInv, _, err := httpput.Invoke(pieces[i], add, slot.inv.Task().Link())
 		if err != nil {
 			return nil, fmt.Errorf("issuing the put of slot %d: %w", i, err)
 		}
-		issued = append(issued, putInv)
-		invs = append(invs, slot.inv, putInv)
+		// The task the slot's node is asked to accept the piece with, once
+		// every put is concluded. It is fixed here so that the stripe's
+		// accept can name it: a node records the task that made its claim.
+		slotInv, err := blobcmds.Accept.Invoke(t.id, slot.provider.ID,
+			&blobcmds.AcceptArguments{Space: space, Blob: pieces[i], Put: promise.AwaitOK{Task: putInv.Task().Link()}},
+			invocation.WithAudience(slot.provider.ID), invocation.WithNoNonce())
+		if err != nil {
+			return nil, fmt.Errorf("issuing the accept of slot %d: %w", i, err)
+		}
+		issued = append(issued, putInv, slotInv)
+		invs = append(invs, slot.inv, putInv, slotInv)
 		rcpts = append(rcpts, slot.rcpt)
-		puts = append(puts, promise.AwaitOK{Task: putInv.Task().Link()})
+		accepts = append(accepts, promise.AwaitOK{Task: slotInv.Task().Link()})
 		expires = max(expires, slot.ok.Address.Expires)
 	}
 	// The upload service runs this task itself, once every put is concluded.
-	// The puts make it unique to this add, so it needs no nonce.
+	// The accepts make it unique to this add, so it needs no nonce.
 	accInv, err := stripecmds.Accept.Invoke(t.id, t.id.DID(),
-		&stripecmds.AcceptArguments{Space: space, Put: puts},
+		&stripecmds.AcceptArguments{Space: space, Accept: accepts},
 		invocation.WithAudience(t.id.DID()), invocation.WithNoNonce())
 	if err != nil {
 		return nil, fmt.Errorf("issuing stripe accept: %w", err)
@@ -241,9 +261,9 @@ func (t *Tasks) storePending(
 		return nil, fmt.Errorf("encoding scheme: %w", err)
 	}
 	if err := ex.Write(ctx, `
-		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline); err != nil {
+		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline, cause)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline, cause); err != nil {
 		return nil, fmt.Errorf("storing pending stripe: %w", err)
 	}
 	for i, slot := range slots {

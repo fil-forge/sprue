@@ -361,14 +361,19 @@ func (c *Client) acceptInvocation(req *AcceptRequest, options []invocation.Optio
 type ReleaseRequest struct {
 	Space  did.DID
 	Digest multihash.Multihash
-	// Cause is the /blob/remove invocation this release translates. The
-	// release arguments link to its task, and the invocation itself (with
-	// CauseProofs) is sent in the request container so the node can verify
-	// the release originates from the space.
+	// Cause is the invocation that justifies the release: the space's
+	// removal, or the /stripe/accept of a stripe that failed. The release
+	// arguments link to its task, and the invocation itself is sent in the
+	// request container so the node can verify it.
 	Cause ucan.Invocation
-	// CauseProofs are the delegations proving the space authorized the Cause
-	// invocation.
+	// CauseProofs are the delegations proving the space authorized a removal.
 	CauseProofs []ucan.Delegation
+	// CauseReceipts are sent with the cause: the receipt of a /stripe/accept
+	// that failed.
+	CauseReceipts []ucan.Receipt
+	// CauseEvidence are invocations sent with the cause: the /stripe/add a
+	// piece of a failed stripe was allocated for, proved by CauseProofs.
+	CauseEvidence []ucan.Invocation
 }
 
 // Release sends a /blob/release invocation to the piri node, releasing the
@@ -393,8 +398,9 @@ func (c *Client) Release(ctx context.Context, req *ReleaseRequest, proofStore uc
 		c.logger,
 		inv,
 		execution.WithDelegations(prfs...),
-		execution.WithInvocations(req.Cause),
+		execution.WithInvocations(append([]ucan.Invocation{req.Cause}, req.CauseEvidence...)...),
 		execution.WithDelegations(req.CauseProofs...),
+		execution.WithReceipts(req.CauseReceipts...),
 	)
 	if err != nil {
 		return nil, nil, nil, err
