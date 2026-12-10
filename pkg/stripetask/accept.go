@@ -289,7 +289,7 @@ func failed(name, format string, args ...any) *outcome {
 	return &outcome{failure: &edm.ErrorModel{ErrorName: name, Message: fmt.Sprintf(format, args...)}}
 }
 
-// settle is the [ActionSettle] handler. Its subject is the stripe's
+// accept is the [ActionAccept] handler. Its subject is the stripe's
 // /stripe/add task link, and its result is the encoded outcome.
 //
 // The outcome is decided once. It is committed with the pending stripe, and
@@ -297,7 +297,7 @@ func failed(name, format string, args ...any) *outcome {
 // agent store, so a run that fails afterwards publishes the same receipt
 // again. A settled stripe is kept for a while, to answer its /stripe/add
 // delivered again, and then forgotten.
-func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
 	add, err := cid.Decode(task.Subject)
 	if err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("parsing subject: %w", err))
@@ -316,9 +316,9 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if pending.outcome != nil {
 		return t.publish(ctx, ex, task.Subject, pending, pending.outcome)
 	}
-	var args SettleArgs
+	var args AcceptArgs
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("decoding settle arguments: %w", err))
+		return nil, taskrunner.Permanent(fmt.Errorf("decoding accept arguments: %w", err))
 	}
 	// The deadline of a stripe that was forgotten is not the deadline of the
 	// stripe its /stripe/add was allocated again for.
@@ -342,7 +342,7 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 		case err == nil:
 		case !errors.As(err, &f):
 			return nil, err
-		case args.Expire && (f.permanent || task.Attempt >= settleRetry.Attempts-1):
+		case args.Expire && (f.permanent || task.Attempt >= acceptRetry.Attempts-1):
 			// Past its deadline a stripe is not left pending for a fault
 			// that has outlasted every attempt.
 			log.Warn("giving up on a stripe that could not be settled by its deadline", zap.Error(err))
@@ -435,8 +435,8 @@ func (t *Tasks) releaseAccepted(ctx context.Context, ex *taskrunner.Exec, pendin
 			return fmt.Errorf("encoding release arguments: %w", err)
 		}
 		specs = append(specs, taskrunner.Spec{
-			Queue:   taskqueue.SpacePiece,
-			Subject: taskqueue.SpacePieceSubject(pending.space, piece.provider, piece.digest),
+			Queue:   taskqueue.SpaceNodePiece,
+			Subject: taskqueue.SpaceNodePieceSubject(pending.space, piece.provider, piece.digest),
 			Action:  ActionRelease,
 			Args:    args.Bytes(),
 		})
@@ -607,11 +607,11 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 		if err := (&PieceArgs{Space: pending.space.String(), Provider: piece.provider.String(), Digest: piece.digest}).MarshalCBOR(&args); err != nil {
 			return nil, broken("encoding piece arguments: %w", err)
 		}
-		turns[taskqueue.SpacePieceSubject(pending.space, piece.provider, piece.digest)] = args.Bytes()
+		turns[taskqueue.SpaceNodePieceSubject(pending.space, piece.provider, piece.digest)] = args.Bytes()
 	}
 	for _, subject := range slices.Sorted(maps.Keys(turns)) {
 		if _, err := ex.Run(ctx, taskrunner.Spec{
-			Queue:   taskqueue.SpacePiece,
+			Queue:   taskqueue.SpaceNodePiece,
 			Subject: subject,
 			Action:  ActionAdd,
 			Args:    turns[subject],

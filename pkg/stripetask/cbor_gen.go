@@ -295,7 +295,7 @@ func (t *PutArgs) UnmarshalCBOR(r io.Reader) (err error) {
 
 	return nil
 }
-func (t *SettleArgs) MarshalCBOR(w io.Writer) error {
+func (t *AcceptArgs) MarshalCBOR(w io.Writer) error {
 	if t == nil {
 		_, err := w.Write(cbg.CborNull)
 		return err
@@ -356,8 +356,8 @@ func (t *SettleArgs) MarshalCBOR(w io.Writer) error {
 	return nil
 }
 
-func (t *SettleArgs) UnmarshalCBOR(r io.Reader) (err error) {
-	*t = SettleArgs{}
+func (t *AcceptArgs) UnmarshalCBOR(r io.Reader) (err error) {
+	*t = AcceptArgs{}
 
 	cr := cbg.NewCborReader(r)
 
@@ -376,7 +376,7 @@ func (t *SettleArgs) UnmarshalCBOR(r io.Reader) (err error) {
 	}
 
 	if extra > cbg.MaxLength {
-		return fmt.Errorf("SettleArgs: map struct too large (%d)", extra)
+		return fmt.Errorf("AcceptArgs: map struct too large (%d)", extra)
 	}
 
 	n := extra

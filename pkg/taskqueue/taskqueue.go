@@ -39,18 +39,18 @@ func SpaceStripeSubject(space did.DID, stripe cid.Cid) string {
 	return space.String() + "/" + stripe.String()
 }
 
-// SpacePiece is the queue of work on one piece on one storage node for one
-// space: what a node keeps a claim for. Its subject is [SpacePieceSubject],
+// SpaceNodePiece is the queue of work on one piece on one storage node for one
+// space: what a node keeps a claim for. Its subject is [SpaceNodePieceSubject],
 // so the release of a claim never overlaps anything else done with it.
-const SpacePiece = "queue-space-piece"
+const SpaceNodePiece = "queue-space-node-piece"
 
-// spacePieceWorkers is how many claims' tasks one instance runs at once.
+// spaceNodePieceWorkers is how many claims' tasks one instance runs at once.
 // Each is a round trip to one storage node.
-const spacePieceWorkers = 16
+const spaceNodePieceWorkers = 16
 
-// SpacePieceSubject is the subject on [SpacePiece] of the piece with digest
+// SpaceNodePieceSubject is the subject on [SpaceNodePiece] of the piece with digest
 // that provider holds for space.
-func SpacePieceSubject(space, provider did.DID, digest multihash.Multihash) string {
+func SpaceNodePieceSubject(space, provider did.DID, digest multihash.Multihash) string {
 	return space.String() + "/" + provider.String() + "/" + digestutil.Format(digest)
 }
 
@@ -60,6 +60,6 @@ func Queues() []taskrunner.QueueOptions {
 	return []taskrunner.QueueOptions{
 		{Name: Stripe, Workers: stripeWorkers},
 		{Name: SpaceStripe, Workers: spaceStripeWorkers},
-		{Name: SpacePiece, Workers: spacePieceWorkers},
+		{Name: SpaceNodePiece, Workers: spaceNodePieceWorkers},
 	}
 }

@@ -13,8 +13,8 @@ type PutArgs struct {
 	Puts []Put `cborgen:"puts"`
 }
 
-// SettleArgs are the arguments of the [ActionSettle] task.
-type SettleArgs struct {
+// AcceptArgs are the arguments of the [ActionAccept] task.
+type AcceptArgs struct {
 	// Expire says the stripe's deadline has passed: a stripe still pending
 	// is given up on.
 	Expire bool `cborgen:"expire"`
