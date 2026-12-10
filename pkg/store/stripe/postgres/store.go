@@ -378,3 +378,14 @@ func (s *Store) HoldsPiece(ctx context.Context, space did.DID, provider did.DID,
 	}
 	return held, nil
 }
+
+func (s *Store) HasPiece(ctx context.Context, space did.DID, digest multihash.Multihash) (bool, error) {
+	var has bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM stripe_piece WHERE space = $1 AND digest = $2)
+	`, space.String(), digestutil.Format(digest)).Scan(&has)
+	if err != nil {
+		return false, fmt.Errorf("checking for stripe piece: %w", err)
+	}
+	return has, nil
+}

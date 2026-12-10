@@ -177,3 +177,19 @@ func (s *Store) HoldsPiece(ctx context.Context, space did.DID, provider did.DID,
 	}
 	return false, nil
 }
+
+func (s *Store) HasPiece(ctx context.Context, space did.DID, digest multihash.Multihash) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	for key, stored := range s.stripes {
+		if key.space != space {
+			continue
+		}
+		for _, piece := range stored.Pieces {
+			if bytes.Equal(piece.Digest, digest) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}

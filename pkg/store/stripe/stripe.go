@@ -122,6 +122,9 @@ type Store interface {
 	Complete(ctx context.Context, task cid.Cid, stripe cid.Cid, record []byte) (Stripe, bool, error)
 	// Get returns a stripe a space holds. May return [ErrStripeNotFound].
 	Get(ctx context.Context, space did.DID, stripe cid.Cid) (Stripe, error)
+	// HasPiece reports whether a stripe the space holds has a piece with the
+	// digest, on any provider.
+	HasPiece(ctx context.Context, space did.DID, digest multihash.Multihash) (bool, error)
 	// HoldsPiece reports whether a stripe the space holds has a piece with
 	// the digest on the provider.
 	HoldsPiece(ctx context.Context, space did.DID, provider did.DID, digest multihash.Multihash) (bool, error)
