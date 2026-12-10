@@ -16,6 +16,7 @@ import (
 	httpcmds "github.com/fil-forge/libforge/commands/http"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/sprue/internal/testutil"
+	"github.com/fil-forge/sprue/pkg/httpput"
 	"github.com/fil-forge/sprue/pkg/piriclient"
 	"github.com/fil-forge/sprue/pkg/provisioning"
 	"github.com/fil-forge/sprue/pkg/routing"
@@ -362,7 +363,7 @@ func (w *digestlessWorld) send(t *testing.T, inv ucan.Invocation) addResult {
 // signed with the key the put invocation carries.
 func putReceipt(t *testing.T, add addResult, ok *httpcmds.PutOK) ucan.Receipt {
 	t.Helper()
-	signer := testutil.Must(deriveDID(add.inv.Task().Link().Hash()))(t)
+	signer := testutil.Must(httpput.Key(add.inv.Task().Link().Hash()))(t)
 	return testutil.Must(receipt.IssueOK(signer, add.putInv.Task().Link(), ok))(t)
 }
 
@@ -388,7 +389,7 @@ func TestDigestlessBlobAdd(t *testing.T) {
 		require.EqualValues(t, 1024, allocs[0].Blob.Size())
 		require.Equal(t, add.inv.Task().Link(), allocs[0].Cause)
 
-		key := testutil.Must(deriveDID(add.inv.Task().Link().Hash()))(t)
+		key := testutil.Must(httpput.Key(add.inv.Task().Link().Hash()))(t)
 		require.Equal(t, key.DID(), add.putInv.Issuer(), "the put key derives from the add task")
 		var putArgs httpcmds.PutArguments
 		require.NoError(t, putArgs.UnmarshalCBOR(bytes.NewReader(add.putInv.ArgumentsBytes())))

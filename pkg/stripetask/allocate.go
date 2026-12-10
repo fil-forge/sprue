@@ -114,15 +114,15 @@ func SlotOf(allocInv ucan.Invocation) (uint64, bool) {
 	return 0, false
 }
 
-// Slot is the allocation of one slot's piece on its storage node.
-type Slot struct {
-	Provider routing.StorageProviderInfo
-	Inv      ucan.Invocation
-	Rcpt     ucan.Receipt
-	OK       blobcmds.AllocateOK
+// allocatedSlot is the allocation of one slot's piece on its storage node.
+type allocatedSlot struct {
+	provider routing.StorageProviderInfo
+	inv      ucan.Invocation
+	rcpt     ucan.Receipt
+	ok       blobcmds.AllocateOK
 }
 
-// Allocate allocates each of a stripe's pieces on a storage node chosen
+// allocateSlots allocates each of a stripe's pieces on a storage node chosen
 // by the placement rule, and returns the allocations in slot order.
 //
 // The slots are allocated together. A node that fails its allocation is left
@@ -130,7 +130,7 @@ type Slot struct {
 // the failed slots alone, until every slot is allocated or the nodes left
 // cannot hold the stripe. When it fails, the allocations that were made are
 // rejected, so their nodes do not hold room for a stripe that will not come.
-func Allocate(
+func allocateSlots(
 	ctx context.Context,
 	router *routing.Service,
 	nodeProvider piriclient.Provider,
@@ -140,8 +140,8 @@ func Allocate(
 	perDomain int,
 	cause cid.Cid,
 	log *zap.Logger,
-) ([]Slot, error) {
-	slots := make([]*Slot, len(pieces))
+) ([]allocatedSlot, error) {
+	slots := make([]*allocatedSlot, len(pieces))
 	var exclusions []did.DID
 	// unsupported records that a node refused the digest code, and allocated
 	// that a node took a piece. Once the nodes run out, the refusal is the
@@ -154,7 +154,7 @@ func Allocate(
 			if slot == nil {
 				missing = append(missing, i)
 			} else {
-				placed = append(placed, slot.Provider.ID)
+				placed = append(placed, slot.provider.ID)
 			}
 		}
 		if len(missing) == 0 {
@@ -164,13 +164,13 @@ func Allocate(
 		nodes, err := router.SelectStripeProviders(ctx, space, len(pieces), perDomain,
 			routing.WithPlaced(placed...), routing.WithExclusions(exclusions...))
 		if err != nil {
-			var made []Slot
+			var made []allocatedSlot
 			for _, slot := range slots {
 				if slot != nil {
 					made = append(made, *slot)
 				}
 			}
-			RejectSlots(ctx, nodeProvider, agentStore, made, log)
+			rejectSlots(ctx, nodeProvider, agentStore, made, log)
 			if unsupported && !allocated && errors.Is(err, routing.ErrCandidateUnavailable) {
 				log.Warn("no storage node supports the digest code")
 				return nil, blobcmds.ErrUnsupportedDigestCode
@@ -201,7 +201,7 @@ func Allocate(
 		}
 	}
 
-	out := make([]Slot, len(slots))
+	out := make([]allocatedSlot, len(slots))
 	for i, slot := range slots {
 		out[i] = *slot
 	}
@@ -220,7 +220,7 @@ func allocateSlot(
 	piece blobcmds.BlobSpec,
 	cause cid.Cid,
 	log *zap.Logger,
-) (*Slot, error) {
+) (*allocatedSlot, error) {
 	client, err := nodeProvider.Client(node.ID, node.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("creating piri client: %w", err)
@@ -246,33 +246,33 @@ func allocateSlot(
 	if ok.Address == nil {
 		return nil, fmt.Errorf("allocation has no address to send the piece to")
 	}
-	made := Slot{Provider: node, Inv: inv, Rcpt: rcpt, OK: *ok}
+	made := allocatedSlot{provider: node, inv: inv, rcpt: rcpt, ok: *ok}
 	if err := writeMessage(ctx, agentStore, []ucan.Invocation{inv}, []ucan.Receipt{rcpt}); err != nil {
 		// The node made the allocation, and nothing else will know of it.
-		RejectSlots(ctx, nodeProvider, agentStore, []Slot{made}, log)
+		rejectSlots(ctx, nodeProvider, agentStore, []allocatedSlot{made}, log)
 		return nil, fmt.Errorf("writing agent message: %w", err)
 	}
 	return &made, nil
 }
 
-// RejectSlots asks each slot's storage node to drop its allocation, for
+// rejectSlots asks each slot's storage node to drop its allocation, for
 // a stripe that is not going to be stored. A node that cannot be reached is
 // logged and skipped: its allocation expires on its own.
-func RejectSlots(ctx context.Context, nodeProvider piriclient.Provider, agentStore agent.Store, slots []Slot, log *zap.Logger) {
+func rejectSlots(ctx context.Context, nodeProvider piriclient.Provider, agentStore agent.Store, slots []allocatedSlot, log *zap.Logger) {
 	// The request may be ending because its context did.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, slot := range slots {
 		wg.Go(func() {
-			log := log.With(zap.Stringer("provider", slot.Provider.ID), zap.Stringer("allocation", slot.Inv.Task().Link()))
-			client, err := nodeProvider.Client(slot.Provider.ID, slot.Provider.Endpoint)
+			log := log.With(zap.Stringer("provider", slot.provider.ID), zap.Stringer("allocation", slot.inv.Task().Link()))
+			client, err := nodeProvider.Client(slot.provider.ID, slot.provider.Endpoint)
 			if err != nil {
 				log.Warn("failed to create piri client to reject stripe allocation", zap.Error(err))
 				return
 			}
-			proofStore := ucanlib.NewContainerProofStore(slot.Provider.Proofs)
-			_, inv, rcpt, err := client.Reject(ctx, &blobcmds.RejectArguments{Allocation: slot.Inv.Task().Link()}, proofStore)
+			proofStore := ucanlib.NewContainerProofStore(slot.provider.Proofs)
+			_, inv, rcpt, err := client.Reject(ctx, &blobcmds.RejectArguments{Allocation: slot.inv.Task().Link()}, proofStore)
 			if err != nil {
 				log.Warn("failed to reject stripe allocation", zap.Error(err))
 				return

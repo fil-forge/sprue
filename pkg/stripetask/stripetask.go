@@ -12,6 +12,7 @@ import (
 
 	"time"
 
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/digestutil"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -29,6 +30,10 @@ import (
 )
 
 const (
+	// ActionAllocate allocates the pieces of the stripe a /stripe/add asks
+	// for, and stores the stripe as pending with its deadline. It runs on
+	// [taskqueue.Stripe], so a /stripe/add delivered twice is allocated once.
+	ActionAllocate = "allocate"
 	// ActionPut records what concluded /http/put tasks reported for the slots
 	// of one pending stripe, and submits [ActionSettle] once every slot has a
 	// report. It runs on [taskqueue.Stripe], so the puts of a stripe are
@@ -103,15 +108,6 @@ type PutRecorder interface {
 	RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.Container, error)
 }
 
-// Expirer gives up on the pending stripes that pass their deadline.
-type Expirer interface {
-	// ExpireAt arranges for the stripe that the /stripe/add task add is
-	// about to allocate to be given up on if it is still pending at
-	// deadline. It is called before the pending stripe is stored, so that no
-	// pending stripe is without its deadline.
-	ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error
-}
-
 // Remover removes the stripes a space holds.
 type Remover interface {
 	// Remove removes a stripe from a space, and queues the release of each
@@ -136,7 +132,7 @@ type Tasks struct {
 
 var (
 	_ PutRecorder = (*Tasks)(nil)
-	_ Expirer     = (*Tasks)(nil)
+	_ Allocator   = (*Tasks)(nil)
 	_ Remover     = (*Tasks)(nil)
 )
 
@@ -144,6 +140,9 @@ var (
 // started. id signs the /stripe/accept receipts.
 func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Service, nodes piriclient.Provider, agentStore agent.Store, blobRegistry blobregistry.Store, replicaStore replica.Store, logger *zap.Logger) (*Tasks, error) {
 	t := &Tasks{runner: runner, id: id, router: router, nodes: nodes, agent: agentStore, blobs: blobRegistry, replicas: replicaStore, log: logger.Named("stripe")}
+	if err := runner.Handle(taskqueue.Stripe, ActionAllocate, t.allocate); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionAllocate, err)
+	}
 	if err := runner.Handle(taskqueue.Stripe, ActionPut, recordPuts); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionPut, err)
 	}
@@ -185,24 +184,6 @@ func (t *Tasks) Remove(ctx context.Context, space did.DID, stripe cid.Cid, cause
 	})
 	if err != nil {
 		return fmt.Errorf("removing stripe: %w", err)
-	}
-	return nil
-}
-
-func (t *Tasks) ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error {
-	var args bytes.Buffer
-	if err := (&SettleArgs{Expire: true}).MarshalCBOR(&args); err != nil {
-		return fmt.Errorf("encoding settle arguments: %w", err)
-	}
-	_, err := t.runner.Submit(ctx, taskrunner.Spec{
-		Queue:     taskqueue.Stripe,
-		Subject:   taskqueue.StripeSubject(add),
-		Action:    ActionSettle,
-		Args:      args.Bytes(),
-		NotBefore: &deadline,
-	})
-	if err != nil {
-		return fmt.Errorf("submitting the stripe's deadline: %w", err)
 	}
 	return nil
 }
@@ -330,7 +311,9 @@ func recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) 
 // task queues.
 type Unavailable struct{}
 
-func (Unavailable) ExpireAt(context.Context, cid.Cid, time.Time) error { return ErrUnavailable }
+func (Unavailable) Allocate(context.Context, cid.Cid, did.DID, *stripecmds.AddArguments) (Allocation, error) {
+	return Allocation{}, ErrUnavailable
+}
 
 // Remove does nothing: a backend that cannot store a stripe holds none.
 func (Unavailable) Remove(context.Context, did.DID, cid.Cid, ucan.Invocation, []ucan.Delegation) error {

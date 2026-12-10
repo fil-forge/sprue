@@ -1229,3 +1229,353 @@ func (t *ReleaseArgs) UnmarshalCBOR(r io.Reader) (err error) {
 
 	return nil
 }
+func (t *AllocateArgs) MarshalCBOR(w io.Writer) error {
+	if t == nil {
+		_, err := w.Write(cbg.CborNull)
+		return err
+	}
+
+	cw := cbg.NewCborWriter(w)
+
+	if _, err := cw.Write([]byte{162}); err != nil {
+		return err
+	}
+
+	// t.Space (string) (string)
+	if len("space") > 8192 {
+		return xerrors.Errorf("Value in field \"space\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("space"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("space")); err != nil {
+		return err
+	}
+
+	if len(t.Space) > 8192 {
+		return xerrors.Errorf("Value in field t.Space was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Space))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string(t.Space)); err != nil {
+		return err
+	}
+
+	// t.Arguments ([]uint8) (slice)
+	if len("arguments") > 8192 {
+		return xerrors.Errorf("Value in field \"arguments\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("arguments"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("arguments")); err != nil {
+		return err
+	}
+
+	if len(t.Arguments) > 2097152 {
+		return xerrors.Errorf("Byte array in field t.Arguments was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.Arguments))); err != nil {
+		return err
+	}
+
+	if _, err := cw.Write(t.Arguments); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (t *AllocateArgs) UnmarshalCBOR(r io.Reader) (err error) {
+	*t = AllocateArgs{}
+
+	cr := cbg.NewCborReader(r)
+
+	maj, extra, err := cr.ReadHeader()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+	}()
+
+	if maj != cbg.MajMap {
+		return fmt.Errorf("cbor input should be of type map")
+	}
+
+	if extra > cbg.MaxLength {
+		return fmt.Errorf("AllocateArgs: map struct too large (%d)", extra)
+	}
+
+	n := extra
+
+	nameBuf := make([]byte, 9)
+	for i := uint64(0); i < n; i++ {
+		nameLen, ok, err := cbg.ReadFullStringIntoBuf(cr, nameBuf, 8192)
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			// Field doesn't exist on this type, so ignore it
+			if err := cbg.ScanForLinks(cr, func(cid.Cid) {}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		switch string(nameBuf[:nameLen]) {
+		// t.Space (string) (string)
+		case "space":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 8192)
+				if err != nil {
+					return err
+				}
+
+				t.Space = string(sval)
+			}
+			// t.Arguments ([]uint8) (slice)
+		case "arguments":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+
+			if extra > 2097152 {
+				return fmt.Errorf("t.Arguments: byte array too large (%d)", extra)
+			}
+			if maj != cbg.MajByteString {
+				return fmt.Errorf("expected byte array")
+			}
+
+			if extra > 0 {
+				t.Arguments = make([]uint8, extra)
+			}
+
+			if _, err := io.ReadFull(cr, t.Arguments); err != nil {
+				return err
+			}
+
+		default:
+			// Field doesn't exist on this type, so ignore it
+			if err := cbg.ScanForLinks(r, func(cid.Cid) {}); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+func (t *AllocateResult) MarshalCBOR(w io.Writer) error {
+	if t == nil {
+		_, err := w.Write(cbg.CborNull)
+		return err
+	}
+
+	cw := cbg.NewCborWriter(w)
+	fieldCount := 3
+
+	if t.Accept == "" {
+		fieldCount--
+	}
+
+	if t.Message == nil {
+		fieldCount--
+	}
+
+	if t.Failure == "" {
+		fieldCount--
+	}
+
+	if _, err := cw.Write(cbg.CborEncodeMajorType(cbg.MajMap, uint64(fieldCount))); err != nil {
+		return err
+	}
+
+	// t.Accept (string) (string)
+	if t.Accept != "" {
+
+		if len("accept") > 8192 {
+			return xerrors.Errorf("Value in field \"accept\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("accept"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("accept")); err != nil {
+			return err
+		}
+
+		if len(t.Accept) > 8192 {
+			return xerrors.Errorf("Value in field t.Accept was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Accept))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string(t.Accept)); err != nil {
+			return err
+		}
+	}
+
+	// t.Failure (string) (string)
+	if t.Failure != "" {
+
+		if len("failure") > 8192 {
+			return xerrors.Errorf("Value in field \"failure\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("failure"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("failure")); err != nil {
+			return err
+		}
+
+		if len(t.Failure) > 8192 {
+			return xerrors.Errorf("Value in field t.Failure was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Failure))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string(t.Failure)); err != nil {
+			return err
+		}
+	}
+
+	// t.Message ([]uint8) (slice)
+	if t.Message != nil {
+
+		if len("message") > 8192 {
+			return xerrors.Errorf("Value in field \"message\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("message"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("message")); err != nil {
+			return err
+		}
+
+		if len(t.Message) > 2097152 {
+			return xerrors.Errorf("Byte array in field t.Message was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.Message))); err != nil {
+			return err
+		}
+
+		if _, err := cw.Write(t.Message); err != nil {
+			return err
+		}
+
+	}
+	return nil
+}
+
+func (t *AllocateResult) UnmarshalCBOR(r io.Reader) (err error) {
+	*t = AllocateResult{}
+
+	cr := cbg.NewCborReader(r)
+
+	maj, extra, err := cr.ReadHeader()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+	}()
+
+	if maj != cbg.MajMap {
+		return fmt.Errorf("cbor input should be of type map")
+	}
+
+	if extra > cbg.MaxLength {
+		return fmt.Errorf("AllocateResult: map struct too large (%d)", extra)
+	}
+
+	n := extra
+
+	nameBuf := make([]byte, 7)
+	for i := uint64(0); i < n; i++ {
+		nameLen, ok, err := cbg.ReadFullStringIntoBuf(cr, nameBuf, 8192)
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			// Field doesn't exist on this type, so ignore it
+			if err := cbg.ScanForLinks(cr, func(cid.Cid) {}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		switch string(nameBuf[:nameLen]) {
+		// t.Accept (string) (string)
+		case "accept":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 8192)
+				if err != nil {
+					return err
+				}
+
+				t.Accept = string(sval)
+			}
+			// t.Failure (string) (string)
+		case "failure":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 8192)
+				if err != nil {
+					return err
+				}
+
+				t.Failure = string(sval)
+			}
+			// t.Message ([]uint8) (slice)
+		case "message":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+
+			if extra > 2097152 {
+				return fmt.Errorf("t.Message: byte array too large (%d)", extra)
+			}
+			if maj != cbg.MajByteString {
+				return fmt.Errorf("expected byte array")
+			}
+
+			if extra > 0 {
+				t.Message = make([]uint8, extra)
+			}
+
+			if _, err := io.ReadFull(cr, t.Message); err != nil {
+				return err
+			}
+
+		default:
+			// Field doesn't exist on this type, so ignore it
+			if err := cbg.ScanForLinks(r, func(cid.Cid) {}); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}

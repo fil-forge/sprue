@@ -2,22 +2,16 @@ package handlers
 
 import (
 	"bytes"
-	"context"
 	"testing"
 	"time"
 
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
-	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/sprue/internal/testutil"
+	"github.com/fil-forge/sprue/pkg/httpput"
 	"github.com/fil-forge/sprue/pkg/store/agent"
-	blob_registry "github.com/fil-forge/sprue/pkg/store/blob_registry/memory"
-	metrics_store "github.com/fil-forge/sprue/pkg/store/metrics/memory"
-	replica_store "github.com/fil-forge/sprue/pkg/store/replica/memory"
-	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	"github.com/fil-forge/sprue/pkg/store/stripe"
-	pgstripe "github.com/fil-forge/sprue/pkg/store/stripe/postgres"
 	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/fil-forge/ucantone/did"
@@ -41,47 +35,21 @@ import (
 // and the handler that concludes puts.
 type stripePutWorld struct {
 	*stripeWorld
-	blobReg  *blob_registry.Store
 	conclude ConclusionHandler
 	remove   server.Route
 	// blobRemove is /blob/remove over the same stores.
 	blobRemove server.Route
-	runner     *taskrunner.Runner
 }
 
 // newStripePutWorld starts a node in each of enclosures enclosures.
 func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
-	pool := testPostgres(t)
-	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(), Logger: logger})
-	require.NoError(t, err)
-
-	// The tasks are made after the world they work in, and the world's
-	// /stripe/add needs them.
-	var tasks *stripetask.Tasks
-	w := &stripePutWorld{
-		stripeWorld: newStripeWorldOn(t, pgstripe.New(pool), lateExpirer{&tasks}, enclosures, 1),
-		blobReg:     blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
-		runner:      runner,
-	}
-	replicas := replica_store.New()
-	tasks, err = stripetask.New(runner, w.uploadService, w.router, w.nodeProvider, w.agentStore, w.blobReg, replicas, logger)
-	require.NoError(t, err)
-	require.NoError(t, runner.Migrate(t.Context()))
-	require.NoError(t, runner.Start(t.Context()))
-	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
-	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, tasks, logger)
-	w.remove = NewStripeRemoveHandler(tasks, logger)
-	w.blobRemove = NewBlobRemoveHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, replicas, w.stripes, logger)
+	w := &stripePutWorld{stripeWorld: newStripeWorld(t, enclosures, 1)}
+	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, w.tasks, logger)
+	w.remove = NewStripeRemoveHandler(w.tasks, logger)
+	w.blobRemove = NewBlobRemoveHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, w.replicas, w.stripes, logger)
 	return w
-}
-
-// lateExpirer is the Expirer of tasks that do not exist yet.
-type lateExpirer struct{ tasks **stripetask.Tasks }
-
-func (e lateExpirer) ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error {
-	return (*e.tasks).ExpireAt(ctx, add, deadline)
 }
 
 // expire runs the stripe's deadline now, and waits for it.
@@ -183,7 +151,7 @@ func (w *stripePutWorld) awaitReleases(t *testing.T, n int) map[did.DID][]digest
 // is a put that failed.
 func (w *stripePutWorld) put(t *testing.T, add stripeAddResult, slot int, digest multihash.Multihash) Conclusion {
 	t.Helper()
-	signer := testutil.Must(deriveDID(add.inv.Task().Link().Hash()))(t)
+	signer := testutil.Must(httpput.Key(add.inv.Task().Link().Hash()))(t)
 	task := add.slots[slot].putInv.Task().Link()
 	var rcpt ucan.Receipt
 	if digest == nil {

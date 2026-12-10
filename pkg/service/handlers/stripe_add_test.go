@@ -13,20 +13,27 @@ import (
 	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/identity"
+	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/sprue/internal/testutil"
+	"github.com/fil-forge/sprue/pkg/httpput"
 	"github.com/fil-forge/sprue/pkg/piriclient"
 	"github.com/fil-forge/sprue/pkg/provisioning"
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	agent_store "github.com/fil-forge/sprue/pkg/store/agent/memory"
+	blob_registry "github.com/fil-forge/sprue/pkg/store/blob_registry/memory"
 	consumer_store "github.com/fil-forge/sprue/pkg/store/consumer/memory"
+	metrics_store "github.com/fil-forge/sprue/pkg/store/metrics/memory"
+	replica_store "github.com/fil-forge/sprue/pkg/store/replica/memory"
 	routingpolicy "github.com/fil-forge/sprue/pkg/store/routing_policy"
 	routing_policy_store "github.com/fil-forge/sprue/pkg/store/routing_policy/memory"
+	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storage_provider_store "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
 	"github.com/fil-forge/sprue/pkg/store/stripe"
-	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
+	pgstripe "github.com/fil-forge/sprue/pkg/store/stripe/postgres"
 	subscription_store "github.com/fil-forge/sprue/pkg/store/subscription/memory"
 	"github.com/fil-forge/sprue/pkg/stripetask"
+	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/execution"
 	"github.com/fil-forge/ucantone/server"
@@ -54,6 +61,11 @@ type stripeWorld struct {
 	add          server.Route
 	router       *routing.Service
 	nodeProvider piriclient.Provider
+	blobReg      *blob_registry.Store
+	replicas     *replica_store.Store
+	// runner runs tasks, the stripe tasks.
+	runner *taskrunner.Runner
+	tasks  *stripetask.Tasks
 	// dropResponse leaves the response to a /stripe/add out of the agent
 	// store, as when the server fails to write it.
 	dropResponse bool
@@ -78,21 +90,10 @@ func (s flakyAgentStore) Write(ctx context.Context, msg ucan.Container, index []
 
 // newStripeWorld starts perEnclosure storage nodes in each of enclosures
 // enclosures, and points the space at a policy that spreads stripes across
-// them.
+// them. The stripe tasks run on Postgres.
 func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 	t.Helper()
-	return newStripeWorldOn(t, stripe_store.New(), noDeadline{}, enclosures, perEnclosure)
-}
-
-// noDeadline arranges no deadline, for the tests that leave stripes pending.
-type noDeadline struct{}
-
-func (noDeadline) ExpireAt(context.Context, cid.Cid, time.Time) error { return nil }
-
-// newStripeWorldOn is newStripeWorld over the given stripe store and the
-// tasks that expire its stripes.
-func newStripeWorldOn(t *testing.T, stripes stripe.Store, expirer stripetask.Expirer, enclosures, perEnclosure int) *stripeWorld {
-	t.Helper()
+	pool := testPostgres(t)
 	logger := zaptest.NewLogger(t)
 	uploadService := testutil.WebService
 	w := &stripeWorld{
@@ -102,7 +103,9 @@ func newStripeWorldOn(t *testing.T, stripes stripe.Store, expirer stripetask.Exp
 		space:         testutil.RandomIssuer(t),
 		unrouted:      testutil.RandomIssuer(t),
 		agentStore:    agent_store.New(),
-		stripes:       stripes,
+		stripes:       pgstripe.New(pool),
+		blobReg:       blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
+		replicas:      replica_store.New(),
 	}
 
 	consumerStore := consumer_store.New()
@@ -143,7 +146,17 @@ func newStripeWorldOn(t *testing.T, stripes stripe.Store, expirer stripetask.Exp
 	router := routing.NewService(spStore, policies, logger)
 	nodeProvider := piriclient.NewProvider(uploadService, logger)
 	w.router, w.nodeProvider = router, nodeProvider
-	w.add = NewStripeAddHandler(uploadService, provisioningSvc, router, nodeProvider, flakyAgentStore{w.agentStore, w}, w.stripes, expirer, logger)
+
+	agentStore := flakyAgentStore{w.agentStore, w}
+	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(), Logger: logger})
+	require.NoError(t, err)
+	w.tasks, err = stripetask.New(runner, uploadService, router, nodeProvider, agentStore, w.blobReg, w.replicas, logger)
+	require.NoError(t, err)
+	require.NoError(t, runner.Migrate(t.Context()))
+	require.NoError(t, runner.Start(t.Context()))
+	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
+	w.runner = runner
+	w.add = NewStripeAddHandler(provisioningSvc, agentStore, w.tasks, logger)
 	return w
 }
 
@@ -253,7 +266,7 @@ func TestStripeAdd(t *testing.T) {
 		require.Equal(t, map[string]int{"enc-0": 1, "enc-1": 1, "enc-2": 1}, w.perEnclosure(add.slots))
 
 		cause := add.inv.Task().Link()
-		key := testutil.Must(deriveDID(cause.Hash()))(t)
+		key := testutil.Must(httpput.Key(cause.Hash()))(t)
 		destinations := map[cid.Cid]bool{}
 		for i, size := range []uint64{6, 4, 6} {
 			slot := add.slots[i]
@@ -288,7 +301,7 @@ func TestStripeAdd(t *testing.T) {
 			require.Equal(t, add.slots[i].provider, piece.Provider, "slot %d", i)
 			require.Nil(t, piece.Digest)
 		}
-		require.WithinDuration(t, time.Now().Add(time.Hour+stripeAcceptGrace), pending.Deadline, time.Minute)
+		require.WithinDuration(t, time.Now().Add(time.Hour+stripetask.AcceptGrace), pending.Deadline, time.Minute)
 	})
 
 	t.Run("allocates a whole copy to each of c enclosures", func(t *testing.T) {
@@ -417,13 +430,35 @@ func TestStripeAdd(t *testing.T) {
 		}
 		require.Equal(t, 3, total, "nothing is allocated twice")
 	})
+
+	t.Run("answers a repeated add whose first answer was never recorded", func(t *testing.T) {
+		w := newStripeWorld(t, 3, 2)
+		// The response is lost, and with it the record of the add's receipt.
+		w.dropResponse = true
+		first := w.addStripe(t, stripecmds.ReedSolomon(2, 1, 4), 10)
+		_, err := w.agentStore.GetReceipt(t.Context(), first.inv.Task().Link())
+		require.ErrorIs(t, err, agent.ErrReceiptNotFound)
+
+		again := w.send(t, first.inv)
+		require.Len(t, again.slots, 3)
+		require.Equal(t, first.accInv.Link(), again.accInv.Link())
+		for i := range first.slots {
+			require.Equal(t, first.slots[i].putInv.Link(), again.slots[i].putInv.Link())
+			require.Equal(t, first.slots[i].allocInv.Link(), again.slots[i].allocInv.Link())
+		}
+		total := 0
+		for _, n := range w.allocations() {
+			total += n
+		}
+		require.Equal(t, 3, total, "nothing is allocated twice")
+	})
 }
 
 // The same invocation delivered twice at once is one add: both deliveries get
 // the same result, and only one set of allocations is kept.
 func TestStripeAddTwiceAtOnce(t *testing.T) {
-	for range 10 {
-		w := newStripeWorld(t, 3, 2)
+	w := newStripeWorld(t, 3, 2)
+	for round := range 10 {
 		inv := w.invoke(t, w.space.DID(), &stripecmds.AddArguments{
 			Scheme: stripecmds.ReedSolomon(2, 1, 4), Size: 10, DigestCode: multihash.SHA2_256,
 		})
@@ -439,12 +474,17 @@ func TestStripeAddTwiceAtOnce(t *testing.T) {
 			require.Len(t, result.slots, 3)
 		}
 		require.Equal(t, results[0].accInv.Link(), results[1].accInv.Link())
-
-		kept := 0
-		for _, node := range w.nodes {
-			kept += len(node.Allocates()) - len(node.Rejects())
+		for i := range results[0].slots {
+			require.Equal(t, results[0].slots[i].putInv.Link(), results[1].slots[i].putInv.Link())
+			require.Equal(t, results[0].slots[i].allocInv.Link(), results[1].slots[i].allocInv.Link())
 		}
-		require.Equal(t, 3, kept, "the allocations of one delivery are kept")
+
+		made := 0
+		for _, node := range w.nodes {
+			made += len(node.Allocates())
+			require.Empty(t, node.Rejects())
+		}
+		require.Equal(t, 3*(round+1), made, "one delivery of each add allocates")
 	}
 }
 
@@ -500,9 +540,15 @@ func TestStripeAddRefusals(t *testing.T) {
 			args: stripecmds.AddArguments{Scheme: stripecmds.Copies(3), Size: 10, DigestCode: sha256},
 			want: routing.InsufficientFailureDomainsErrorName},
 	}
+	// A refusal leaves nothing behind, so the cases with as many enclosures
+	// share a world.
+	worlds := map[int]*stripeWorld{}
 	for _, tc := range tests {
+		if worlds[tc.enclosures] == nil {
+			worlds[tc.enclosures] = newStripeWorld(t, tc.enclosures, 1)
+		}
+		w := worlds[tc.enclosures]
 		t.Run(tc.name, func(t *testing.T) {
-			w := newStripeWorld(t, tc.enclosures, 1)
 			space := w.space.DID()
 			if tc.unrouted {
 				space = w.unrouted.DID()
