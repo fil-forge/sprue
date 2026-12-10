@@ -52,8 +52,13 @@ type pendingStripe struct {
 	accepting bool
 	// cause is the /stripe/add the stripe was allocated for and the
 	// delegations that prove it, as an encoded container.
-	cause  []byte
-	pieces []pendingPiece
+	cause []byte
+	// issued is the tasks issued for the stripe and the receipts of its
+	// allocations, as an encoded container.
+	issued []byte
+	// settled says the outcome is published.
+	settled bool
+	pieces  []pendingPiece
 }
 
 // pendingPiece is one slot of a pending stripe.
@@ -65,7 +70,7 @@ type pendingPiece struct {
 	digest multihash.Multihash
 	// failed says the slot's put was concluded without a usable digest.
 	failed bool
-	// put is the encoded receipt that reported digest.
+	// put is the encoded receipt of the slot's put, once it is concluded.
 	put []byte
 }
 
@@ -77,8 +82,9 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	var scheme []byte
 	var size int64
 	err := db.QueryRow(ctx, `
-		SELECT space, accept, scheme, size, outcome, accepting, cause FROM stripe_pending WHERE task = $1
-	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting, &p.cause)
+		SELECT space, accept, scheme, size, outcome, accepting, cause, issued, settled_at IS NOT NULL
+		FROM stripe_pending WHERE task = $1
+	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome, &p.accepting, &p.cause, &p.issued, &p.settled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -139,80 +145,109 @@ type slotTasks struct {
 	blob blobcmds.BlobSpec
 }
 
-// tasksOf reads each slot's tasks from the agent store, in slot order,
-// following the stripe's /stripe/accept invocation.
-func (t *Tasks) tasksOf(ctx context.Context, pending *pendingStripe) ([]slotTasks, error) {
-	slots := len(pending.pieces)
-	accInv, err := t.agent.GetInvocation(ctx, pending.accept)
+// issuedTasks are the tasks issued for a pending stripe.
+type issuedTasks struct {
+	// accept is the stripe's /stripe/accept invocation.
+	accept ucan.Invocation
+	// slots holds each slot's tasks, in slot order.
+	slots []slotTasks
+}
+
+// tasks reads the tasks issued for the stripe from its record, following the
+// stripe's /stripe/accept invocation to each slot's accept, put and
+// allocation.
+func (p *pendingStripe) tasks() (*issuedTasks, error) {
+	issued, err := container.Decode(p.issued)
 	if err != nil {
-		return nil, retry("getting the stripe accept invocation: %w", err)
+		return nil, fmt.Errorf("decoding the stripe's tasks: %w", err)
+	}
+	byTask := map[cid.Cid]ucan.Invocation{}
+	for _, inv := range issued.Invocations() {
+		byTask[inv.Task().Link()] = inv
+	}
+	accInv, ok := byTask[p.accept]
+	if !ok {
+		return nil, errors.New("the stripe's tasks do not include its accept")
 	}
 	var accArgs stripecmds.AcceptArguments
 	if err := accArgs.UnmarshalCBOR(bytes.NewReader(accInv.ArgumentsBytes())); err != nil {
-		return nil, broken("decoding the stripe accept arguments: %w", err)
+		return nil, fmt.Errorf("decoding the stripe accept arguments: %w", err)
 	}
-	if len(accArgs.Accept) != slots {
-		return nil, broken("the stripe accept names %d accepts for %d slots", len(accArgs.Accept), slots)
+	if len(accArgs.Accept) != len(p.pieces) {
+		return nil, fmt.Errorf("the stripe accept names %d accepts for %d slots", len(accArgs.Accept), len(p.pieces))
 	}
 
-	out := make([]slotTasks, slots)
-	acceptTasks := make([]cid.Cid, slots)
-	for i, accept := range accArgs.Accept {
-		acceptTasks[i] = accept.Task
-		out[i].accept = accept.Task
-	}
-	acceptInvs, err := t.agent.GetInvocations(ctx, acceptTasks)
-	if err != nil {
-		return nil, retry("getting the accept invocations: %w", err)
-	}
-	putTasks := make([]cid.Cid, slots)
-	for i, task := range acceptTasks {
-		accept, ok := acceptInvs[task]
+	out := &issuedTasks{accept: accInv, slots: make([]slotTasks, len(p.pieces))}
+	for i, named := range accArgs.Accept {
+		accept, ok := byTask[named.Task]
 		if !ok {
-			return nil, retry("getting the accept invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
+			return nil, fmt.Errorf("the stripe's tasks do not include the accept of slot %d", i)
 		}
 		var acceptArgs blobcmds.AcceptArguments
 		if err := acceptArgs.UnmarshalCBOR(bytes.NewReader(accept.ArgumentsBytes())); err != nil {
-			return nil, broken("decoding the accept arguments of slot %d: %w", i, err)
+			return nil, fmt.Errorf("decoding the accept arguments of slot %d: %w", i, err)
 		}
-		putTasks[i] = acceptArgs.Put.Task
-	}
-	putInvs, err := t.agent.GetInvocations(ctx, putTasks)
-	if err != nil {
-		return nil, retry("getting the put invocations: %w", err)
-	}
-	allocTasks := make([]cid.Cid, slots)
-	for i, task := range putTasks {
-		put, ok := putInvs[task]
+		put, ok := byTask[acceptArgs.Put.Task]
 		if !ok {
-			return nil, retry("getting the put invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
+			return nil, fmt.Errorf("the stripe's tasks do not include the put of slot %d", i)
 		}
 		var putArgs httpcmds.PutArguments
 		if err := putArgs.UnmarshalCBOR(bytes.NewReader(put.ArgumentsBytes())); err != nil {
-			return nil, broken("decoding the put arguments of slot %d: %w", i, err)
+			return nil, fmt.Errorf("decoding the put arguments of slot %d: %w", i, err)
 		}
-		out[i].put = put
-		if putArgs.Destination.Task != pending.pieces[i].allocation {
-			return nil, broken("the put of slot %d does not send to the slot's allocation", i)
+		if putArgs.Destination.Task != p.pieces[i].allocation {
+			return nil, fmt.Errorf("the put of slot %d does not send to the slot's allocation", i)
 		}
-		allocTasks[i] = putArgs.Destination.Task
-	}
-	allocInvs, err := t.agent.GetInvocations(ctx, allocTasks)
-	if err != nil {
-		return nil, retry("getting the allocate invocations: %w", err)
-	}
-	for i, task := range allocTasks {
-		alloc, ok := allocInvs[task]
+		alloc, ok := byTask[putArgs.Destination.Task]
 		if !ok {
-			return nil, retry("getting the allocate invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
+			return nil, fmt.Errorf("the stripe's tasks do not include the allocation of slot %d", i)
 		}
 		var allocArgs blobcmds.AllocateArguments
 		if err := allocArgs.UnmarshalCBOR(bytes.NewReader(alloc.ArgumentsBytes())); err != nil {
-			return nil, broken("decoding the allocate arguments of slot %d: %w", i, err)
+			return nil, fmt.Errorf("decoding the allocate arguments of slot %d: %w", i, err)
 		}
-		out[i].blob = allocArgs.Blob
+		out.slots[i] = slotTasks{accept: named.Task, put: put, blob: allocArgs.Blob}
 	}
 	return out, nil
+}
+
+// answer is what a /stripe/add delivered again is answered with, as an
+// encoded container: the tasks issued for the stripe and the receipts of its
+// allocations, the receipts of the puts concluded since, and the stripe's
+// outcome once it is decided.
+func (p *pendingStripe) answer() ([]byte, error) {
+	issued, err := container.Decode(p.issued)
+	if err != nil {
+		return nil, fmt.Errorf("decoding the stripe's tasks: %w", err)
+	}
+	invs := issued.Invocations()
+	rcpts := issued.Receipts()
+	for slot, piece := range p.pieces {
+		if piece.put == nil {
+			continue
+		}
+		rcpt, err := receipt.Decode(piece.put)
+		if err != nil {
+			return nil, fmt.Errorf("decoding the put receipt of slot %d: %w", slot, err)
+		}
+		rcpts = append(rcpts, rcpt)
+	}
+	if p.outcome != nil {
+		outcome, err := container.Decode(p.outcome)
+		if err != nil {
+			return nil, fmt.Errorf("decoding the outcome: %w", err)
+		}
+		invs = append(invs, outcome.Invocations()...)
+		rcpts = append(rcpts, outcome.Receipts()...)
+	}
+	encoded, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(invs...),
+		container.WithReceipts(rcpts...),
+	))
+	if err != nil {
+		return nil, fmt.Errorf("encoding the answer: %w", err)
+	}
+	return encoded, nil
 }
 
 // outcome is how a stripe's /stripe/accept ends: with ok or with failure,
@@ -225,8 +260,8 @@ type outcome struct {
 }
 
 // fault is a failure to settle a stripe that says nothing about the stripe:
-// a storage node or the agent store that did not answer, which is tried
-// again, or records that cannot be read, which is not.
+// a storage node that did not answer, which is tried again, or records that
+// cannot be read, which is not.
 type fault struct {
 	err       error
 	permanent bool
@@ -257,7 +292,8 @@ func failed(name, format string, args ...any) *outcome {
 // The outcome is decided once. It is committed with the pending stripe, and
 // with the stripe when there is one, before the receipt is written to the
 // agent store, so a run that fails afterwards publishes the same receipt
-// again.
+// again. A settled stripe is kept for a while, to answer its /stripe/add
+// delivered again, and then forgotten.
 func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
 	add, err := cid.Decode(task.Subject)
 	if err != nil {
@@ -267,16 +303,24 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if err != nil {
 		return nil, err
 	}
-	// A stripe that is settled has no pending record.
+	// A stripe that was forgotten has no record.
 	if pending == nil {
 		return nil, nil
 	}
+	if pending.settled {
+		return pending.outcome, nil
+	}
 	if pending.outcome != nil {
-		return t.publish(ctx, ex, task.Subject, pending.outcome)
+		return t.publish(ctx, ex, task.Subject, pending, pending.outcome)
 	}
 	var args SettleArgs
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding settle arguments: %w", err))
+	}
+	// The deadline of a stripe that was forgotten is not the deadline of the
+	// stripe its /stripe/add was allocated again for.
+	if args.Expire && args.Accept != pending.accept.String() {
+		return nil, nil
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
 	complete := true
@@ -345,7 +389,7 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if err := ex.Checkpoint(ctx); err != nil {
 		return nil, err
 	}
-	return t.publish(ctx, ex, task.Subject, encoded)
+	return t.publish(ctx, ex, task.Subject, pending, encoded)
 }
 
 // releaseAccepted queues an [ActionRelease] for each piece of a stripe that
@@ -356,10 +400,11 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 // Each release shows its node the stripe's /stripe/accept and failure, the
 // receipt of that task, and the /stripe/add its piece was allocated for.
 func (t *Tasks) releaseAccepted(ctx context.Context, ex *taskrunner.Exec, pending *pendingStripe, failure ucan.Receipt) error {
-	accInv, err := t.agent.GetInvocation(ctx, pending.accept)
+	issued, err := pending.tasks()
 	if err != nil {
-		return retry("getting the stripe accept invocation: %w", err)
+		return broken("reading the stripe's tasks: %w", err)
 	}
+	accInv := issued.accept
 	added, err := container.Decode(pending.cause)
 	if err != nil {
 		return broken("decoding the stripe add the stripe was allocated for: %w", err)
@@ -400,8 +445,9 @@ func (t *Tasks) releaseAccepted(ctx context.Context, ex *taskrunner.Exec, pendin
 }
 
 // publish writes a decided outcome to the agent store, where the receipt is
-// read by its task, and deletes the pending stripe.
-func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string, encoded []byte) ([]byte, error) {
+// read by its task, marks the stripe settled, and queues [ActionForget] for
+// when the settled stripe is no longer kept.
+func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string, pending *pendingStripe, encoded []byte) ([]byte, error) {
 	msg, err := container.Decode(encoded)
 	if err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding the outcome: %w", err))
@@ -409,10 +455,47 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 	if err := t.agent.Write(ctx, msg, agent.Index(msg)); err != nil {
 		return nil, fmt.Errorf("writing the outcome: %w", err)
 	}
-	if err := ex.Write(ctx, `DELETE FROM stripe_pending WHERE task = $1`, subject); err != nil {
+	if err := ex.Write(ctx, `UPDATE stripe_pending SET settled_at = NOW() WHERE task = $1`, subject); err != nil {
 		return nil, err
 	}
+	forget := forgetAt(pending, time.Now())
+	if _, err := ex.Submit(ctx, taskrunner.Spec{
+		Queue:     taskqueue.Stripe,
+		Subject:   subject,
+		Action:    ActionForget,
+		NotBefore: &forget,
+	}); err != nil {
+		return nil, fmt.Errorf("submitting %s: %w", ActionForget, err)
+	}
 	return encoded, nil
+}
+
+// forgetAt is when a stripe settled at now is no longer kept: when its
+// /stripe/add expires, since the invocation cannot be delivered again after
+// that, and at the latest [SettledRetention] from now.
+func forgetAt(pending *pendingStripe, now time.Time) time.Time {
+	latest := now.Add(SettledRetention)
+	added, err := container.Decode(pending.cause)
+	if err != nil {
+		return latest
+	}
+	for _, inv := range added.Invocations() {
+		if inv.Command() != stripecmds.Add.Command {
+			continue
+		}
+		if exp := inv.Expiration(); exp != nil {
+			if expires := time.Unix(int64(*exp), 0); expires.Before(latest) {
+				return expires
+			}
+		}
+	}
+	return latest
+}
+
+// forget is the [ActionForget] handler. Its subject is the stripe's
+// /stripe/add task link.
+func forget(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+	return nil, ex.Write(ctx, `DELETE FROM stripe_pending WHERE task = $1 AND settled_at IS NOT NULL`, task.Subject)
 }
 
 // decide works out how the stripe's /stripe/accept ends, accepting the
@@ -493,10 +576,11 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 		pending.accepting = true
 	}
 
-	slots, err := t.tasksOf(ctx, pending)
+	issued, err := pending.tasks()
 	if err != nil {
-		return nil, err
+		return nil, broken("reading the stripe's tasks: %w", err)
 	}
+	slots := issued.slots
 	// Each piece's turn on its node is taken before the node is asked to
 	// accept it, and kept until the piece's row commits, so a release of
 	// the same claim runs wholly before or wholly after. Turns are taken in

@@ -172,7 +172,7 @@ func newStripeWorld(t *testing.T, enclosures, perEnclosure int) *stripeWorld {
 	require.NoError(t, runner.Start(t.Context()))
 	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
 	w.runner = runner
-	w.add = NewStripeAddHandler(provisioningSvc, agentStore, w.tasks, logger)
+	w.add = NewStripeAddHandler(provisioningSvc, w.tasks, logger)
 	return w
 }
 

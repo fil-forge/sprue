@@ -25,6 +25,9 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
+	"github.com/fil-forge/ucantone/ucan/invocation"
+	"github.com/fil-forge/ucantone/ucan/receipt"
+	"github.com/fil-forge/ucantone/validator"
 	"github.com/ipfs/go-cid"
 	"go.uber.org/zap"
 )
@@ -44,6 +47,10 @@ const (
 	// or gives the stripe up, and issues the /stripe/accept receipt either
 	// way. It runs on [taskqueue.Stripe].
 	ActionSettle = "settle"
+	// ActionForget deletes the record of a settled stripe once its
+	// /stripe/add can no longer be delivered again. It runs on
+	// [taskqueue.Stripe].
+	ActionForget = "forget"
 	// ActionHold takes a stripe's turn in its space for the task that runs
 	// it, and reports whether the space holds the stripe. It runs on
 	// [taskqueue.SpaceStripe], only as the child of another task.
@@ -81,14 +88,24 @@ var releaseRetry = taskrunner.RetryPolicy{
 // stripe to be settled, to answer with its /stripe/accept receipt.
 const settleWait = 30 * time.Second
 
-// settleRetry is tried when a storage node or the agent store cannot be
-// reached. A stripe still pending after the last attempt is settled again
+// settleRetry is tried when a storage node cannot be reached, or the agent
+// store that the outcome is published to. A stripe still pending after the last attempt is settled again
 // when one of its puts is concluded again, and given up on at its deadline.
 var settleRetry = taskrunner.RetryPolicy{
 	First:      time.Second,
 	Max:        time.Minute,
 	Multiplier: 2,
 	Attempts:   8,
+	Jitter:     0.2,
+}
+
+// forgetRetry is tried when the settled stripe cannot be deleted, so that a
+// passing fault does not leave its record behind for good.
+var forgetRetry = taskrunner.RetryPolicy{
+	First:      time.Minute,
+	Max:        time.Hour,
+	Multiplier: 2,
+	Attempts:   12,
 	Jitter:     0.2,
 }
 
@@ -99,7 +116,9 @@ var ErrUnavailable = errors.New("stripes need the postgres storage backend")
 type PutRecorder interface {
 	// RecordPuts records what each put reported for its slot of the stripe
 	// that the /stripe/add task add allocated. The first report for a slot
-	// stands, and a stripe that is no longer pending records nothing.
+	// stands, and a stripe that is no longer pending records nothing. A
+	// report is recorded only when its receipt is for the put issued for
+	// the slot and is signed by that put's issuer.
 	//
 	// When the puts complete the stripe and it is settled in time, the
 	// result is its /stripe/accept receipt with the invocations it names.
@@ -143,11 +162,14 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	if err := runner.Handle(taskqueue.Stripe, ActionAllocate, t.allocate); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionAllocate, err)
 	}
-	if err := runner.Handle(taskqueue.Stripe, ActionPut, recordPuts); err != nil {
+	if err := runner.Handle(taskqueue.Stripe, ActionPut, t.recordPuts); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionPut, err)
 	}
 	if err := runner.Handle(taskqueue.Stripe, ActionSettle, t.settle, taskrunner.WithRetry(settleRetry)); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionSettle, err)
+	}
+	if err := runner.Handle(taskqueue.Stripe, ActionForget, forget, taskrunner.WithRetry(forgetRetry)); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionForget, err)
 	}
 	if err := runner.Handle(taskqueue.SpaceStripe, ActionHold, hold); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionHold, err)
@@ -231,52 +253,50 @@ func (t *Tasks) RecordPuts(ctx context.Context, add cid.Cid, puts []Put) (ucan.C
 // recordPuts is the [ActionPut] handler. Its subject is the stripe's
 // /stripe/add task link, and its result is the ID of the [ActionSettle] task
 // it submitted, if it did.
-func recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
 	var args PutArgs
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
 		return nil, fmt.Errorf("decoding puts: %w", err)
 	}
-
-	rows, err := ex.DB().Query(ctx, `
-		SELECT slot, digest IS NOT NULL OR failed FROM stripe_pending_piece WHERE task = $1
-	`, task.Subject)
+	pending, err := readPending(ctx, ex.DB(), task.Subject)
 	if err != nil {
-		return nil, fmt.Errorf("reading pending stripe: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-	// reported says whether each slot already has a report.
-	reported := map[uint64]bool{}
-	for rows.Next() {
-		var slot int64
-		var has bool
-		if err := rows.Scan(&slot, &has); err != nil {
-			return nil, fmt.Errorf("reading pending stripe: %w", err)
-		}
-		reported[uint64(slot)] = has
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("reading pending stripe: %w", err)
-	}
-	// A stripe that was accepted or given up on has no slots left to fill.
-	if len(reported) == 0 {
+	// A stripe that is settled has no slots left to fill.
+	if pending == nil || pending.settled {
 		return nil, nil
+	}
+	issued, err := pending.tasks()
+	if err != nil {
+		return nil, taskrunner.Permanent(fmt.Errorf("reading the stripe's tasks: %w", err))
+	}
+	log := t.log.With(zap.String("cause", task.Subject))
+	// reported says whether each slot already has a report.
+	reported := make([]bool, len(pending.pieces))
+	for slot, piece := range pending.pieces {
+		reported[slot] = piece.digest != nil || piece.failed
 	}
 
 	for _, put := range args.Puts {
-		has, ok := reported[put.Slot]
-		if !ok {
+		if put.Slot >= uint64(len(reported)) {
 			return nil, fmt.Errorf("stripe has no slot %d", put.Slot)
 		}
 		// The first report for a slot stands, in the table and in this task.
-		if has {
+		if reported[put.Slot] {
+			continue
+		}
+		// A report that is not for the put issued for the slot leaves the
+		// slot open.
+		if err := verifyPut(ctx, issued.slots[put.Slot].put, put.Receipt); err != nil {
+			log.Warn("dropping an unverified report of a stripe put", zap.Uint64("slot", put.Slot), zap.Error(err))
 			continue
 		}
 		reported[put.Slot] = true
 		if put.Digest == nil {
 			err = ex.Write(ctx, `
-				UPDATE stripe_pending_piece SET failed = TRUE
+				UPDATE stripe_pending_piece SET failed = TRUE, put = $3
 				WHERE task = $1 AND slot = $2 AND digest IS NULL AND NOT failed
-			`, task.Subject, int64(put.Slot))
+			`, task.Subject, int64(put.Slot), put.Receipt)
 		} else {
 			err = ex.Write(ctx, `
 				UPDATE stripe_pending_piece SET digest = $3, put = $4
@@ -305,6 +325,30 @@ func recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) 
 		return nil, fmt.Errorf("submitting %s: %w", ActionSettle, err)
 	}
 	return settle[:], nil
+}
+
+// verifyPut checks that encoded is a receipt of put, signed by its issuer.
+func verifyPut(ctx context.Context, put ucan.Invocation, encoded []byte) error {
+	rcpt, err := receipt.Decode(encoded)
+	if err != nil {
+		return fmt.Errorf("decoding receipt: %w", err)
+	}
+	if rcpt.Ran() != put.Task().Link() {
+		return fmt.Errorf("receipt is for task %s, the slot's put is %s", rcpt.Ran(), put.Task().Link())
+	}
+	if rcpt.Issuer() != put.Issuer() {
+		return fmt.Errorf("receipt is issued by %s, the put by %s", rcpt.Issuer(), put.Issuer())
+	}
+	// A receipt is an /ucan/assert/receipt invocation on the wire; verify its
+	// signature as one.
+	rcptInv, err := invocation.Decode(encoded)
+	if err != nil {
+		return fmt.Errorf("decoding receipt: %w", err)
+	}
+	if err := validator.ValidateToken(ctx, rcptInv); err != nil {
+		return fmt.Errorf("verifying receipt: %w", err)
+	}
+	return nil
 }
 
 // Unavailable stands in for the stripe tasks on a storage backend without

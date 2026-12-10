@@ -7,7 +7,7 @@ type Put struct {
 	// Digest is the digest of the bytes sent. It is nil for a put that
 	// failed, or that reported no digest of the stripe's hash function.
 	Digest []byte `cborgen:"digest,omitempty"`
-	// Receipt is the encoded receipt that reported Digest.
+	// Receipt is the encoded receipt of the put.
 	Receipt []byte `cborgen:"receipt,omitempty"`
 }
 
@@ -21,6 +21,11 @@ type SettleArgs struct {
 	// Expire says the stripe's deadline has passed: a stripe still pending
 	// is given up on.
 	Expire bool `cborgen:"expire"`
+	// Accept is the link of the /stripe/accept task of the stripe the
+	// deadline was set for, which every deadline names. A /stripe/add that
+	// is allocated again after its stripe was forgotten has another, and
+	// this deadline is not its own.
+	Accept string `cborgen:"accept,omitempty"`
 }
 
 // RemoveArgs are the arguments of the [ActionRemove] task.
@@ -79,8 +84,9 @@ type AllocateResult struct {
 	// stripe. It is empty when the stripe could not be allocated.
 	Accept string `cborgen:"accept,omitempty"`
 	// Message is the encoded container of the tasks issued for the stripe
-	// and the receipts of its allocations. It is empty for a stripe that an
-	// earlier run allocated.
+	// and the receipts of its allocations. For a stripe that an earlier run
+	// allocated it also carries the receipts of the puts concluded since,
+	// and the stripe's outcome once it is decided.
 	Message []byte `cborgen:"message,omitempty"`
 	// Failure names why the stripe could not be allocated.
 	Failure string `cborgen:"failure,omitempty"`

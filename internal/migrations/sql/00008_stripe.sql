@@ -7,9 +7,23 @@
 --
 -- accept is the /stripe/accept task the stripe's receipt is issued for.
 --
+-- expires_at is the stripe's deadline: when it is given up on if it is still
+-- incomplete. It is the latest expiry of its allocations' upload addresses
+-- and a grace period for accepts in flight, and is not the expiry of the
+-- /stripe/add invocation.
+--
+-- issued is the tasks issued for the stripe and the receipts of its
+-- allocations, as an encoded container: each slot's /blob/allocate with its
+-- receipt, its /http/put and its /blob/accept, and the /stripe/accept. The
+-- stripe is settled from it, and a /stripe/add delivered again is answered
+-- with it.
+--
 -- outcome is the stripe's /stripe/accept receipt with the invocations it
--- names, as an encoded container. It is set once the outcome is decided, and
--- the row is deleted once it is published.
+-- names, as an encoded container. It is set once the outcome is decided.
+--
+-- settled_at is when the outcome was published. A settled stripe is kept so
+-- that its /stripe/add, delivered again, is answered as it was: until that
+-- invocation expires, and for no longer than a day.
 --
 -- accepting is set before any storage node is asked to accept a piece of the
 -- stripe. From then until the stripe's outcome is decided its pieces count as
@@ -25,10 +39,12 @@ CREATE TABLE stripe_pending (
     accept      TEXT        NOT NULL,
     scheme      BYTEA       NOT NULL,
     size        BIGINT      NOT NULL,
-    deadline    TIMESTAMPTZ NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
     outcome     BYTEA,
     accepting   BOOLEAN     NOT NULL DEFAULT FALSE,
     cause       BYTEA       NOT NULL,
+    issued      BYTEA       NOT NULL,
+    settled_at  TIMESTAMPTZ,
     inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -42,8 +58,9 @@ CREATE TABLE stripe_pending (
 -- digest of the stripe's hash function. A slot has a digest or is failed,
 -- never both.
 --
--- put is the receipt of the slot's /http/put that reported digest, which the
--- storage node is shown when it is asked to accept the piece.
+-- put is the receipt of the slot's /http/put, set when the put is concluded.
+-- The storage node is shown the receipt that reported digest when it is asked
+-- to accept the piece.
 CREATE TABLE stripe_pending_piece (
     task     TEXT    NOT NULL REFERENCES stripe_pending (task) ON DELETE CASCADE,
     slot     INTEGER NOT NULL,

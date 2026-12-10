@@ -21,7 +21,6 @@ import (
 	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/fil-forge/ucantone/ucan/promise"
 	"github.com/ipfs/go-cid"
-	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 )
 
@@ -33,6 +32,10 @@ const (
 	allocateWait = time.Minute
 	// cancelTimeout is how long cancelling an abandoned add may take.
 	cancelTimeout = 5 * time.Second
+	// SettledRetention is the longest a settled stripe is kept to answer its
+	// /stripe/add delivered again. It is kept until that invocation expires,
+	// when this is sooner.
+	SettledRetention = 24 * time.Hour
 )
 
 // allocateFailures are the reasons a stripe cannot be allocated that a
@@ -52,9 +55,9 @@ type Allocation struct {
 	// Accept is the /stripe/accept task that completes the stripe.
 	Accept cid.Cid
 	// Message carries the tasks issued for the stripe and the receipts of
-	// its allocations. It is nil when an earlier delivery of the same
-	// /stripe/add allocated the stripe: the tasks are then in the agent
-	// store.
+	// its allocations. When an earlier delivery of the same /stripe/add
+	// allocated the stripe, it also carries the receipts of the puts
+	// concluded since, and the stripe's outcome once it is decided.
 	Message ucan.Container
 }
 
@@ -63,7 +66,9 @@ type Allocator interface {
 	// Allocate allocates each piece of the stripe that the /stripe/add task
 	// add asks for on a storage node chosen by the placement rule, and
 	// stores the stripe as pending with its deadline. A /stripe/add
-	// delivered more than once is allocated once.
+	// delivered more than once is allocated once, for as long as the stripe
+	// is pending and, once it is settled, until the invocation expires or
+	// [SettledRetention] has passed.
 	//
 	// A stripe that cannot be placed fails with the error that says why:
 	// [routing.ErrNoRoutingPolicy], [routing.ErrInsufficientFailureDomains],
@@ -132,10 +137,8 @@ func (t *Tasks) Allocate(ctx context.Context, inv ucan.Invocation, proofs []ucan
 	if alloc.Accept, err = cid.Decode(result.Accept); err != nil {
 		return Allocation{}, fmt.Errorf("parsing stripe accept link: %w", err)
 	}
-	if len(result.Message) > 0 {
-		if alloc.Message, err = container.Decode(result.Message); err != nil {
-			return Allocation{}, fmt.Errorf("decoding allocate message: %w", err)
-		}
+	if alloc.Message, err = container.Decode(result.Message); err != nil {
+		return Allocation{}, fmt.Errorf("decoding allocate message: %w", err)
 	}
 	return alloc, nil
 }
@@ -168,14 +171,17 @@ func (t *Tasks) allocate(ctx context.Context, ex *taskrunner.Exec, task taskrunn
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", space))
 
 	// An earlier delivery of the same /stripe/add allocated the stripe.
-	var accept string
-	err = ex.DB().QueryRow(ctx, `SELECT accept FROM stripe_pending WHERE task = $1`, task.Subject).Scan(&accept)
-	if err == nil {
-		log.Debug("stripe is already allocated")
-		return encodeAllocateResult(&AllocateResult{Accept: accept})
+	earlier, err := readPending(ctx, ex.DB(), task.Subject)
+	if err != nil {
+		return nil, err
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("reading pending stripe: %w", err)
+	if earlier != nil {
+		log.Debug("stripe is already allocated")
+		message, err := earlier.answer()
+		if err != nil {
+			return nil, taskrunner.Permanent(err)
+		}
+		return encodeAllocateResult(&AllocateResult{Accept: earlier.accept.String(), Message: message})
 	}
 
 	pieces, perDomain, err := Pieces(&addArgs)
@@ -248,10 +254,17 @@ func (t *Tasks) storePending(
 	}
 	issued = append(issued, accInv)
 	invs = append(invs, accInv)
-	// A later delivery of the /stripe/add is answered from the agent store,
-	// whether or not the first answer was recorded there.
+	// The conclusion of a put finds its invocation in the agent store by the
+	// task its receipt names.
 	if err := writeMessage(ctx, t.agent, issued, nil); err != nil {
 		return nil, fmt.Errorf("recording the stripe's tasks: %w", err)
+	}
+	message, err := container.Encode(container.Raw, container.New(
+		container.WithInvocations(invs...),
+		container.WithReceipts(rcpts...),
+	))
+	if err != nil {
+		return nil, fmt.Errorf("encoding the stripe's tasks: %w", err)
 	}
 
 	// The stripe is given up on once no allocation can still take its piece.
@@ -261,9 +274,9 @@ func (t *Tasks) storePending(
 		return nil, fmt.Errorf("encoding scheme: %w", err)
 	}
 	if err := ex.Write(ctx, `
-		INSERT INTO stripe_pending (task, space, accept, scheme, size, deadline, cause)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline, cause); err != nil {
+		INSERT INTO stripe_pending (task, space, accept, scheme, size, expires_at, cause, issued)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, subject, space.String(), accInv.Task().Link().String(), scheme.Bytes(), int64(args.Size), deadline, cause, message); err != nil {
 		return nil, fmt.Errorf("storing pending stripe: %w", err)
 	}
 	for i, slot := range slots {
@@ -275,7 +288,7 @@ func (t *Tasks) storePending(
 		}
 	}
 	var settleArgs bytes.Buffer
-	if err := (&SettleArgs{Expire: true}).MarshalCBOR(&settleArgs); err != nil {
+	if err := (&SettleArgs{Expire: true, Accept: accInv.Task().Link().String()}).MarshalCBOR(&settleArgs); err != nil {
 		return nil, fmt.Errorf("encoding settle arguments: %w", err)
 	}
 	if _, err := ex.Submit(ctx, taskrunner.Spec{
@@ -286,14 +299,6 @@ func (t *Tasks) storePending(
 		NotBefore: &deadline,
 	}); err != nil {
 		return nil, fmt.Errorf("submitting the stripe's deadline: %w", err)
-	}
-
-	message, err := container.Encode(container.Raw, container.New(
-		container.WithInvocations(invs...),
-		container.WithReceipts(rcpts...),
-	))
-	if err != nil {
-		return nil, fmt.Errorf("encoding the stripe's tasks: %w", err)
 	}
 	return &AllocateResult{Accept: accInv.Task().Link().String(), Message: message}, nil
 }

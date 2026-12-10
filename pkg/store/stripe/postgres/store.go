@@ -71,7 +71,7 @@ type querier interface {
 }
 
 func getPending(ctx context.Context, q querier, task cid.Cid) (stripe.Pending, error) {
-	query := `SELECT space, accept, scheme, size, deadline FROM stripe_pending WHERE task = $1`
+	query := `SELECT space, accept, scheme, size, expires_at FROM stripe_pending WHERE task = $1 AND settled_at IS NULL`
 	var (
 		spaceStr string
 		accept   string
