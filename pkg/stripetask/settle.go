@@ -39,7 +39,9 @@ const nodeTimeout = 30 * time.Second
 // pendingStripe is a pending stripe as its rows stood when the task read
 // them.
 type pendingStripe struct {
-	space  did.DID
+	space did.DID
+	// accept is the /stripe/accept task the stripe's receipt is issued for.
+	accept cid.Cid
 	scheme stripecmds.Scheme
 	size   uint64
 	// outcome is the encoded outcome, once it is decided.
@@ -50,6 +52,8 @@ type pendingStripe struct {
 // pendingPiece is one slot of a pending stripe.
 type pendingPiece struct {
 	provider did.DID
+	// allocation is the slot's /blob/allocate task.
+	allocation cid.Cid
 	// digest is the digest the slot's put reported, nil until it is concluded.
 	digest multihash.Multihash
 	// failed says the slot's put was concluded without a usable digest.
@@ -62,12 +66,12 @@ type pendingPiece struct {
 // there is none.
 func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pendingStripe, error) {
 	var p pendingStripe
-	var space string
+	var space, accept string
 	var scheme []byte
 	var size int64
 	err := db.QueryRow(ctx, `
-		SELECT space, scheme, size, outcome FROM stripe_pending WHERE task = $1
-	`, task).Scan(&space, &scheme, &size, &p.outcome)
+		SELECT space, accept, scheme, size, outcome FROM stripe_pending WHERE task = $1
+	`, task).Scan(&space, &accept, &scheme, &size, &p.outcome)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -77,13 +81,16 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	if p.space, err = did.Parse(space); err != nil {
 		return nil, fmt.Errorf("parsing space: %w", err)
 	}
+	if p.accept, err = cid.Decode(accept); err != nil {
+		return nil, fmt.Errorf("parsing accept task: %w", err)
+	}
 	if err := p.scheme.UnmarshalCBOR(bytes.NewReader(scheme)); err != nil {
 		return nil, fmt.Errorf("decoding scheme: %w", err)
 	}
 	p.size = uint64(size)
 
 	rows, err := db.Query(ctx, `
-		SELECT provider, digest, failed, put FROM stripe_pending_piece WHERE task = $1 ORDER BY slot ASC
+		SELECT provider, allocation, digest, failed, put FROM stripe_pending_piece WHERE task = $1 ORDER BY slot ASC
 	`, task)
 	if err != nil {
 		return nil, fmt.Errorf("reading pending pieces: %w", err)
@@ -91,13 +98,16 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	defer rows.Close()
 	for rows.Next() {
 		var piece pendingPiece
-		var provider string
+		var provider, allocation string
 		var digest *string
-		if err := rows.Scan(&provider, &digest, &piece.failed, &piece.put); err != nil {
+		if err := rows.Scan(&provider, &allocation, &digest, &piece.failed, &piece.put); err != nil {
 			return nil, fmt.Errorf("reading pending pieces: %w", err)
 		}
 		if piece.provider, err = did.Parse(provider); err != nil {
 			return nil, fmt.Errorf("parsing provider: %w", err)
+		}
+		if piece.allocation, err = cid.Decode(allocation); err != nil {
+			return nil, fmt.Errorf("parsing allocation task: %w", err)
 		}
 		if digest != nil {
 			if piece.digest, err = digestutil.Parse(*digest); err != nil {
@@ -112,86 +122,68 @@ func readPending(ctx context.Context, db taskrunner.Querier, task string) (*pend
 	return &p, nil
 }
 
-// stripeTasks are the tasks /stripe/add issued for a stripe.
-type stripeTasks struct {
-	// accept is the /stripe/accept task the add promised.
-	accept cid.Cid
-	// slots holds each slot's tasks, in slot order.
-	slots []slotTasks
-}
-
-// slotTasks are the tasks of one slot.
+// slotTasks are the tasks a slot's piece is accepted with.
 type slotTasks struct {
-	alloc ucan.Invocation
-	put   ucan.Invocation
+	put ucan.Invocation
 	// blob is the piece as the allocation named it.
 	blob blobcmds.BlobSpec
 }
 
-// tasksOf reads the tasks of the stripe of a /stripe/add from the agent
-// store, following the add's receipt.
-func (t *Tasks) tasksOf(ctx context.Context, add cid.Cid, slots int) (*stripeTasks, error) {
-	addRcpt, err := t.agent.GetReceipt(ctx, add)
+// tasksOf reads each slot's tasks from the agent store, in slot order,
+// following the stripe's /stripe/accept invocation.
+func (t *Tasks) tasksOf(ctx context.Context, pending *pendingStripe) ([]slotTasks, error) {
+	slots := len(pending.pieces)
+	accInv, err := t.agent.GetInvocation(ctx, pending.accept)
 	if err != nil {
-		return nil, fmt.Errorf("getting the stripe add receipt: %w", err)
-	}
-	o, _ := addRcpt.Out().Unpack()
-	var addOK stripecmds.AddOK
-	if addRcpt.Out().IsErr() {
-		return nil, taskrunner.Permanent(errors.New("the stripe add failed"))
-	}
-	if err := addOK.UnmarshalCBOR(bytes.NewReader(o)); err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("decoding the stripe add result: %w", err))
-	}
-	accInv, err := t.agent.GetInvocation(ctx, addOK.Site.Task)
-	if err != nil {
-		return nil, fmt.Errorf("getting the stripe accept invocation: %w", err)
+		return nil, retry("getting the stripe accept invocation: %w", err)
 	}
 	var accArgs stripecmds.AcceptArguments
 	if err := accArgs.UnmarshalCBOR(bytes.NewReader(accInv.ArgumentsBytes())); err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("decoding the stripe accept arguments: %w", err))
+		return nil, broken("decoding the stripe accept arguments: %w", err)
 	}
 	if len(accArgs.Put) != slots {
-		return nil, taskrunner.Permanent(fmt.Errorf("the stripe accept names %d puts for %d slots", len(accArgs.Put), slots))
+		return nil, broken("the stripe accept names %d puts for %d slots", len(accArgs.Put), slots)
 	}
 
-	out := &stripeTasks{accept: addOK.Site.Task, slots: make([]slotTasks, slots)}
+	out := make([]slotTasks, slots)
 	putTasks := make([]cid.Cid, slots)
 	for i, put := range accArgs.Put {
 		putTasks[i] = put.Task
 	}
 	putInvs, err := t.agent.GetInvocations(ctx, putTasks)
 	if err != nil {
-		return nil, fmt.Errorf("getting the put invocations: %w", err)
+		return nil, retry("getting the put invocations: %w", err)
 	}
 	allocTasks := make([]cid.Cid, slots)
 	for i, task := range putTasks {
 		put, ok := putInvs[task]
 		if !ok {
-			return nil, fmt.Errorf("getting the put invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
+			return nil, retry("getting the put invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
 		}
 		var putArgs httpcmds.PutArguments
 		if err := putArgs.UnmarshalCBOR(bytes.NewReader(put.ArgumentsBytes())); err != nil {
-			return nil, taskrunner.Permanent(fmt.Errorf("decoding the put arguments of slot %d: %w", i, err))
+			return nil, broken("decoding the put arguments of slot %d: %w", i, err)
 		}
-		out.slots[i].put = put
+		out[i].put = put
+		if putArgs.Destination.Task != pending.pieces[i].allocation {
+			return nil, broken("the put of slot %d does not send to the slot's allocation", i)
+		}
 		allocTasks[i] = putArgs.Destination.Task
 	}
 	allocInvs, err := t.agent.GetInvocations(ctx, allocTasks)
 	if err != nil {
-		return nil, fmt.Errorf("getting the allocate invocations: %w", err)
+		return nil, retry("getting the allocate invocations: %w", err)
 	}
 	for i, task := range allocTasks {
 		alloc, ok := allocInvs[task]
 		if !ok {
-			return nil, fmt.Errorf("getting the allocate invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
+			return nil, retry("getting the allocate invocation of slot %d: %w", i, agent.ErrInvocationNotFound)
 		}
 		var allocArgs blobcmds.AllocateArguments
 		if err := allocArgs.UnmarshalCBOR(bytes.NewReader(alloc.ArgumentsBytes())); err != nil {
-			return nil, taskrunner.Permanent(fmt.Errorf("decoding the allocate arguments of slot %d: %w", i, err))
+			return nil, broken("decoding the allocate arguments of slot %d: %w", i, err)
 		}
-		out.slots[i].alloc = alloc
-		out.slots[i].blob = allocArgs.Blob
+		out[i].blob = allocArgs.Blob
 	}
 	return out, nil
 }
@@ -204,6 +196,29 @@ type outcome struct {
 	invs    []ucan.Invocation
 	rcpts   []ucan.Receipt
 }
+
+// fault is a failure to settle a stripe that says nothing about the stripe:
+// a storage node or the agent store that did not answer, which is tried
+// again, or records that cannot be read, which is not.
+type fault struct {
+	err       error
+	permanent bool
+}
+
+func (f *fault) Error() string { return f.err.Error() }
+func (f *fault) Unwrap() error { return f.err }
+
+// retry is the fault of something that did not answer.
+func retry(format string, args ...any) error {
+	return &fault{err: fmt.Errorf(format, args...)}
+}
+
+// broken is the fault of records that cannot be read.
+func broken(format string, args ...any) error {
+	return &fault{err: fmt.Errorf(format, args...), permanent: true}
+}
+
+func allSlots(int) bool { return true }
 
 func failed(name, format string, args ...any) *outcome {
 	return &outcome{failure: &edm.ErrorModel{ErrorName: name, Message: fmt.Sprintf(format, args...)}}
@@ -232,29 +247,53 @@ func (t *Tasks) settle(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if pending.outcome != nil {
 		return t.publish(ctx, ex, task.Subject, pending.outcome)
 	}
-	for _, piece := range pending.pieces {
-		if piece.digest == nil && !piece.failed {
-			return nil, nil
-		}
+	var args SettleArgs
+	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
+		return nil, taskrunner.Permanent(fmt.Errorf("decoding settle arguments: %w", err))
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
-
-	tasks, err := t.tasksOf(ctx, add, len(pending.pieces))
-	if err != nil {
-		return nil, err
+	complete := true
+	for _, piece := range pending.pieces {
+		if piece.digest == nil && !piece.failed {
+			complete = false
+		}
 	}
-	out, err := t.decide(ctx, ex, add, pending, tasks, log)
-	if err != nil {
-		return nil, err
+
+	var out *outcome
+	switch {
+	case complete:
+		out, err = t.decide(ctx, ex, add, pending, log)
+		var f *fault
+		switch {
+		case err == nil:
+		case !errors.As(err, &f):
+			return nil, err
+		case args.Expire && (f.permanent || task.Attempt >= settleRetry.Attempts-1):
+			// Past its deadline a stripe is not left pending for a fault
+			// that has outlasted every attempt.
+			log.Warn("giving up on a stripe that could not be settled by its deadline", zap.Error(err))
+			t.reject(ctx, pending, allSlots, log)
+			out = failed(stripecmds.StripeExpiredErrorName, "the stripe could not be completed by its deadline")
+		case f.permanent:
+			return nil, taskrunner.Permanent(err)
+		default:
+			return nil, err
+		}
+	case args.Expire:
+		t.reject(ctx, pending, allSlots, log)
+		out = failed(stripecmds.StripeExpiredErrorName, "the puts of the stripe were not all concluded by its deadline")
+	default:
+		// Puts are still to come.
+		return nil, nil
 	}
 
 	var rcpt ucan.Receipt
 	if out.failure != nil {
 		log.Warn("stripe not accepted", zap.String("name", out.failure.ErrorName), zap.String("message", out.failure.Message))
-		rcpt, err = receipt.IssueErr(t.id, tasks.accept, out.failure)
+		rcpt, err = receipt.IssueErr(t.id, pending.accept, out.failure)
 	} else {
 		log.Debug("stripe accepted", zap.Stringer("stripe", out.ok.Stripe))
-		rcpt, err = receipt.IssueOK(t.id, tasks.accept, out.ok)
+		rcpt, err = receipt.IssueOK(t.id, pending.accept, out.ok)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("issuing the stripe accept receipt: %w", err)
@@ -295,13 +334,12 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 
 // decide works out how the stripe's /stripe/accept ends, accepting the
 // pieces on their nodes and listing the stripe's rows when it succeeds. An
-// error is a fault to try again after, such as a node that did not answer.
-func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pending *pendingStripe, tasks *stripeTasks, log *zap.Logger) (*outcome, error) {
-	all := func(int) bool { return true }
+// error is a [fault], or the task runner's own.
+func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pending *pendingStripe, log *zap.Logger) (*outcome, error) {
 	digests := make([]multihash.Multihash, len(pending.pieces))
 	for slot, piece := range pending.pieces {
 		if piece.failed {
-			t.reject(ctx, pending, tasks, all, log)
+			t.reject(ctx, pending, allSlots, log)
 			return failed(stripecmds.PutFailedErrorName, "the put of slot %d failed", slot), nil
 		}
 		digests[slot] = piece.digest
@@ -309,7 +347,7 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	if pending.scheme.Copies != nil {
 		for slot, digest := range digests {
 			if !bytes.Equal(digest, digests[0]) {
-				t.reject(ctx, pending, tasks, all, log)
+				t.reject(ctx, pending, allSlots, log)
 				return failed(stripecmds.DigestMismatchErrorName, "the copies in slots 0 and %d have different digests", slot), nil
 			}
 		}
@@ -317,15 +355,15 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 
 	record, err := stripecmds.RecordFor(pending.scheme, pending.size, digests)
 	if err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("building the stripe record: %w", err))
+		return nil, broken("building the stripe record: %w", err)
 	}
 	var encoded bytes.Buffer
 	if err := record.MarshalCBOR(&encoded); err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("encoding the stripe record: %w", err))
+		return nil, broken("encoding the stripe record: %w", err)
 	}
 	stripe, err := record.Link()
 	if err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("linking the stripe record: %w", err))
+		return nil, broken("linking the stripe record: %w", err)
 	}
 	log = log.With(zap.Stringer("stripe", stripe))
 
@@ -333,7 +371,7 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	// space.
 	var holdArgs bytes.Buffer
 	if err := (&HoldArgs{Space: pending.space.String(), Stripe: stripe.String()}).MarshalCBOR(&holdArgs); err != nil {
-		return nil, fmt.Errorf("encoding hold arguments: %w", err)
+		return nil, broken("encoding hold arguments: %w", err)
 	}
 	held, err := ex.Run(ctx, taskrunner.Spec{
 		Queue:   taskqueue.SpaceStripe,
@@ -349,17 +387,21 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 		// ones are not wanted.
 		cause, err := cid.Decode(string(held))
 		if err != nil {
-			return nil, taskrunner.Permanent(fmt.Errorf("parsing the cause of the stripe held: %w", err))
+			return nil, broken("parsing the cause of the stripe held: %w", err)
 		}
 		sites, commitments, err := t.heldSites(ctx, cause)
 		if err != nil {
-			return nil, err
+			return nil, retry("reading the stripe the space holds: %w", err)
 		}
 		log.Debug("space already holds the stripe")
-		t.reject(ctx, pending, tasks, all, log)
+		t.reject(ctx, pending, allSlots, log)
 		return &outcome{ok: &stripecmds.AcceptOK{Stripe: stripe, Site: sites}, invs: commitments}, nil
 	}
 
+	slots, err := t.tasksOf(ctx, pending)
+	if err != nil {
+		return nil, err
+	}
 	accepted := make([]*acceptedPiece, len(pending.pieces))
 	errs := make([]error, len(pending.pieces))
 	nodeCtx, cancel := context.WithTimeout(ctx, nodeTimeout)
@@ -367,7 +409,7 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	var wg sync.WaitGroup
 	for slot := range pending.pieces {
 		wg.Go(func() {
-			accepted[slot], errs[slot] = t.acceptPiece(nodeCtx, pending.space, pending.pieces[slot], tasks.slots[slot])
+			accepted[slot], errs[slot] = t.acceptPiece(nodeCtx, pending.space, pending.pieces[slot], slots[slot])
 		})
 	}
 	wg.Wait()
@@ -381,12 +423,14 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 			if refused < 0 {
 				refused = slot
 			}
+		case errors.As(err, new(*fault)):
+			return nil, err
 		default:
-			return nil, fmt.Errorf("accepting the piece of slot %d: %w", slot, err)
+			return nil, retry("accepting the piece of slot %d: %w", slot, err)
 		}
 	}
 	if refused >= 0 {
-		t.reject(ctx, pending, tasks, func(slot int) bool { return accepted[slot] == nil }, log)
+		t.reject(ctx, pending, func(slot int) bool { return accepted[slot] == nil }, log)
 		return failed(stripecmds.PieceNotAcceptedErrorName, "the storage node of slot %d did not accept its piece", refused), nil
 	}
 
@@ -495,7 +539,7 @@ func (e *refusedError) Unwrap() error { return e.err }
 func (t *Tasks) acceptPiece(ctx context.Context, space did.DID, piece pendingPiece, slot slotTasks) (*acceptedPiece, error) {
 	putRcpt, err := receipt.Decode(piece.put)
 	if err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("decoding the put receipt: %w", err))
+		return nil, broken("decoding the put receipt: %w", err)
 	}
 	info, err := t.router.GetProviderInfo(ctx, piece.provider)
 	if err != nil {
@@ -564,7 +608,7 @@ func checkLocationContent(commitment ucan.Invocation, digest multihash.Multihash
 // reject asks the storage node of each slot that which selects to drop its
 // allocation. A node that cannot be reached is logged and skipped: its
 // allocation expires on its own.
-func (t *Tasks) reject(ctx context.Context, pending *pendingStripe, tasks *stripeTasks, which func(slot int) bool, log *zap.Logger) {
+func (t *Tasks) reject(ctx context.Context, pending *pendingStripe, which func(slot int) bool, log *zap.Logger) {
 	ctx, cancel := context.WithTimeout(ctx, nodeTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -572,7 +616,7 @@ func (t *Tasks) reject(ctx context.Context, pending *pendingStripe, tasks *strip
 		if !which(slot) {
 			continue
 		}
-		allocation := tasks.slots[slot].alloc.Task().Link()
+		allocation := piece.allocation
 		wg.Go(func() {
 			log := log.With(zap.Int("slot", slot), zap.Stringer("provider", piece.provider), zap.Stringer("allocation", allocation))
 			info, err := t.router.GetProviderInfo(ctx, piece.provider)

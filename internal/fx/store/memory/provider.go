@@ -52,6 +52,7 @@ var Module = fx.Module("memory-store",
 		NewStorageProviderStore,
 		NewStripeStore,
 		NewStripePutRecorder,
+		NewStripeExpirer,
 		NewSubscriptionStore,
 		NewUploadStore,
 	),
@@ -92,6 +93,12 @@ func NewStripeStore() stripe.Store {
 // NewStripePutRecorder stands in for the stripe tasks, which need the task
 // queues of the Postgres backend: it fails every put of a stripe piece.
 func NewStripePutRecorder() stripetask.PutRecorder {
+	return stripetask.Unavailable{}
+}
+
+// NewStripeExpirer stands in for the stripe tasks too: it fails every
+// /stripe/add, since a stripe cannot be stored without them.
+func NewStripeExpirer() stripetask.Expirer {
 	return stripetask.Unavailable{}
 }
 

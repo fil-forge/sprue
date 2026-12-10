@@ -157,7 +157,7 @@ func clonePending(p stripe.Pending) stripe.Pending {
 func clonePieces(pieces []stripe.Piece) []stripe.Piece {
 	cloned := make([]stripe.Piece, len(pieces))
 	for i, piece := range pieces {
-		cloned[i] = stripe.Piece{Provider: piece.Provider, Digest: slices.Clone(piece.Digest), Failed: piece.Failed}
+		cloned[i] = stripe.Piece{Provider: piece.Provider, Allocation: piece.Allocation, Digest: slices.Clone(piece.Digest), Failed: piece.Failed}
 	}
 	return cloned
 }

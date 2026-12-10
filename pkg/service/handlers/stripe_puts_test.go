@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	httpcmds "github.com/fil-forge/libforge/commands/http"
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/sprue/internal/testutil"
+	"github.com/fil-forge/sprue/pkg/store/agent"
 	blob_registry "github.com/fil-forge/sprue/pkg/store/blob_registry/memory"
 	metrics_store "github.com/fil-forge/sprue/pkg/store/metrics/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
@@ -19,6 +21,7 @@ import (
 	edm "github.com/fil-forge/ucantone/errors/datamodel"
 	"github.com/fil-forge/ucantone/ipld/datamodel"
 	"github.com/fil-forge/ucantone/ucan"
+	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
@@ -32,6 +35,7 @@ type stripePutWorld struct {
 	*stripeWorld
 	blobReg  *blob_registry.Store
 	conclude ConclusionHandler
+	runner   *taskrunner.Runner
 }
 
 // newStripePutWorld starts a node in each of enclosures enclosures.
@@ -42,17 +46,39 @@ func newStripePutWorld(t *testing.T, enclosures int) *stripePutWorld {
 	runner, err := taskrunner.New(pool, taskrunner.Options{Schema: "public", Queues: taskqueue.Queues(), Logger: logger})
 	require.NoError(t, err)
 
+	// The tasks are made after the world they work in, and the world's
+	// /stripe/add needs them.
+	var tasks *stripetask.Tasks
 	w := &stripePutWorld{
-		stripeWorld: newStripeWorldOn(t, pgstripe.New(pool), enclosures, 1),
+		stripeWorld: newStripeWorldOn(t, pgstripe.New(pool), lateExpirer{&tasks}, enclosures, 1),
 		blobReg:     blob_registry.New(spacediff_store.New(), metrics_store.NewSpaceStore(), metrics_store.New()),
+		runner:      runner,
 	}
-	tasks, err := stripetask.New(runner, w.uploadService, w.router, w.nodeProvider, w.agentStore, logger)
+	tasks, err = stripetask.New(runner, w.uploadService, w.router, w.nodeProvider, w.agentStore, logger)
 	require.NoError(t, err)
 	require.NoError(t, runner.Migrate(t.Context()))
 	require.NoError(t, runner.Start(t.Context()))
 	t.Cleanup(func() { _ = runner.Stop(context.WithoutCancel(t.Context())) })
 	w.conclude = NewHTTPPutConcludeHandler(w.router, w.nodeProvider, w.agentStore, w.blobReg, tasks, logger)
 	return w
+}
+
+// lateExpirer is the Expirer of tasks that do not exist yet.
+type lateExpirer struct{ tasks **stripetask.Tasks }
+
+func (e lateExpirer) ExpireAt(ctx context.Context, add cid.Cid, deadline time.Time) error {
+	return (*e.tasks).ExpireAt(ctx, add, deadline)
+}
+
+// expire runs the stripe's deadline now, and waits for it.
+func (w *stripePutWorld) expire(t *testing.T, add stripeAddResult) {
+	t.Helper()
+	subject := taskqueue.StripeSubject(add.inv.Task().Link())
+	due, err := w.runner.Expedite(t.Context(), taskqueue.Stripe, subject, stripetask.ActionSettle)
+	require.NoError(t, err)
+	require.Len(t, due[subject], 1, "the stripe has one deadline")
+	_, err = w.runner.Wait(t.Context(), taskqueue.Stripe, due[subject][0])
+	require.NoError(t, err)
 }
 
 // put is the conclusion of slot's /http/put, reporting digest. A nil digest
@@ -283,6 +309,58 @@ func TestStripeAccept(t *testing.T) {
 		_, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
 		require.NoError(t, err)
 		require.Empty(t, w.rejects())
+	})
+
+	t.Run("fails with StripeExpired at the deadline when puts are outstanding", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		_, err := w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 0, testutil.RandomMultihash(t))})
+		require.NoError(t, err)
+
+		w.expire(t, add)
+		rcpt, err := w.agentStore.GetReceipt(ctx, add.accInv.Task().Link())
+		require.NoError(t, err)
+		meta := container.New(container.WithReceipts(rcpt))
+		require.Equal(t, stripecmds.StripeExpiredErrorName, w.refused(t, add, meta))
+		require.Zero(t, w.accepts())
+		rejected := w.rejects()
+		for _, slot := range add.slots {
+			require.True(t, rejected[slot.allocInv.Task().Link()], "every allocation is rejected")
+		}
+
+		// A put concluded afterwards finds no stripe to record against.
+		late, err := w.conclude.Handler(ctx, []Conclusion{w.put(t, add, 1, testutil.RandomMultihash(t))})
+		require.NoError(t, err)
+		require.Nil(t, late)
+		require.Zero(t, w.accepts())
+	})
+
+	t.Run("expires a stripe whose add was never answered", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		// The response is lost, and with it the record of the add's receipt
+		// and of the tasks it issued.
+		w.dropResponse = true
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		_, err := w.agentStore.GetReceipt(ctx, add.inv.Task().Link())
+		require.ErrorIs(t, err, agent.ErrReceiptNotFound)
+
+		w.expire(t, add)
+		_, err = w.stripes.GetPending(ctx, add.inv.Task().Link())
+		require.ErrorIs(t, err, stripe.ErrPendingNotFound)
+		require.Len(t, w.rejects(), 3)
+	})
+
+	t.Run("leaves a stored stripe alone at its deadline", func(t *testing.T) {
+		w := newStripePutWorld(t, 3)
+		add := w.addStripe(t, stripecmds.Copies(3), 1024)
+		digest := testutil.RandomMultihash(t)
+		ok := w.accepted(t, add, w.putAll(t, add, []multihash.Multihash{digest, digest, digest}))
+
+		w.expire(t, add)
+		_, err := w.stripes.Get(ctx, w.space.DID(), ok.Stripe)
+		require.NoError(t, err)
+		require.Empty(t, w.rejects())
+		w.accepted(t, add, container.New(container.WithReceipts(testutil.Must(w.agentStore.GetReceipt(ctx, add.accInv.Task().Link()))(t))))
 	})
 
 	t.Run("keeps the stripe a space already holds", func(t *testing.T) {

@@ -46,6 +46,9 @@ type Piece struct {
 	// Digest is the digest of the piece. In a pending stripe it is the digest
 	// the slot's /http/put reported, and nil until that put is concluded.
 	Digest multihash.Multihash
+	// Allocation is the link of the /blob/allocate task that allocated the
+	// slot of a pending stripe on Provider.
+	Allocation cid.Cid
 	// Failed is set in a pending stripe when the slot's /http/put was
 	// concluded with a failure or with no usable digest.
 	Failed bool
@@ -58,6 +61,8 @@ type Pending struct {
 	Task cid.Cid
 	// Space the stripe is being added to.
 	Space did.DID
+	// Accept is the link of the /stripe/accept task the add promised.
+	Accept cid.Cid
 	// Scheme is the scheme and its parameters.
 	Scheme stripecmds.Scheme
 	// Size is the length in bytes of the data the stripe stores.
