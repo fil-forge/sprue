@@ -193,7 +193,7 @@ func recordStripePuts(ctx context.Context, recorder stripetask.PutRecorder, allo
 			blobs = append(blobs, conclusion)
 			continue
 		}
-		slot, ok := stripeSlotOf(allocInv)
+		slot, ok := stripetask.SlotOf(allocInv)
 		if !ok {
 			blobs = append(blobs, conclusion)
 			continue
