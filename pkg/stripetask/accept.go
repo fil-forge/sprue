@@ -351,7 +351,7 @@ func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 			out = failed(stripecmds.StripeExpiredErrorName, "the stripe could not be completed by its deadline")
 		case f.permanent:
 			return nil, taskrunner.Permanent(err)
-		case f != nil && task.Attempt >= acceptRetry.Attempts-1:
+		case task.Attempt >= acceptRetry.Attempts-1:
 			// A node that has not answered in any attempt is not waited for
 			// until the deadline: the client learns now that the write
 			// failed, and tries again on nodes chosen afresh.
