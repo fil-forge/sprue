@@ -545,7 +545,15 @@ func TestStripeAccept(t *testing.T) {
 		digests := []multihash.Multihash{digest, digest, digest}
 
 		first := w.addStripe(t, stripecmds.Copies(3), 1024)
-		held := w.accepted(t, first, w.putAll(t, first, digests))
+		firstMeta := w.putAll(t, first, digests)
+		held := w.accepted(t, first, firstMeta)
+
+		// A request that carries the first stripe's receipt without the
+		// commitments it names is stored like any other, and the agent
+		// index then finds the receipt in that message alone.
+		redelivered := container.New(container.WithReceipts(w.acceptReceipt(t, first, firstMeta)))
+		require.NoError(t, w.agentStore.Write(ctx, redelivered, agent.Index(redelivered)))
+		w.replaced = map[cid.Cid]ucan.Container{first.accInv.Task().Link(): redelivered}
 
 		second := w.addStripe(t, stripecmds.Copies(3), 1024)
 		require.NotEqual(t, first.inv.Task().Link(), second.inv.Task().Link())

@@ -19,6 +19,7 @@ import (
 	"github.com/fil-forge/sprue/pkg/piriclient"
 	"github.com/fil-forge/sprue/pkg/provisioning"
 	"github.com/fil-forge/sprue/pkg/routing"
+	"github.com/fil-forge/sprue/pkg/store"
 	"github.com/fil-forge/sprue/pkg/store/agent"
 	agent_store "github.com/fil-forge/sprue/pkg/store/agent/memory"
 	blob_registry "github.com/fil-forge/sprue/pkg/store/blob_registry/memory"
@@ -75,10 +76,14 @@ type stripeWorld struct {
 	// failWrite, when set, fails the write of an agent message it returns
 	// true for.
 	failWrite func(msg ucan.Container) bool
+	// replaced holds, by task, the one message the agent index finds for the
+	// task once a later write has replaced its entry, as the index on
+	// Postgres does.
+	replaced map[cid.Cid]ucan.Container
 }
 
 // flakyAgentStore is the world's agent store with the writes it is told to
-// fail.
+// fail, and the index entries it is told were replaced.
 type flakyAgentStore struct {
 	agent.Store
 	w *stripeWorld
@@ -89,6 +94,13 @@ func (s flakyAgentStore) Write(ctx context.Context, msg ucan.Container, index []
 		return fmt.Errorf("agent store is down")
 	}
 	return s.Store.Write(ctx, msg, index)
+}
+
+func (s flakyAgentStore) List(ctx context.Context, task cid.Cid, options ...agent.ListOption) (store.Page[ucan.Container], error) {
+	if msg, ok := s.w.replaced[task]; ok {
+		return store.Page[ucan.Container]{Results: []ucan.Container{msg}}, nil
+	}
+	return s.Store.List(ctx, task, options...)
 }
 
 // newStripeWorld starts perEnclosure storage nodes in each of enclosures
