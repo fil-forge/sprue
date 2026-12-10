@@ -1,6 +1,9 @@
 package testutil
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -40,17 +43,7 @@ func createPostgres(t *testing.T, upTo int64) *pgxpool.Pool {
 	t.Helper()
 
 	ctx := t.Context()
-	container, err := tcpostgres.Run(ctx,
-		"postgres:16-alpine",
-		tcpostgres.WithDatabase(testPostgresDB),
-		tcpostgres.WithUsername(testPostgresUser),
-		tcpostgres.WithPassword(testPostgresPass),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(30*time.Second),
-		),
-	)
+	container, err := runPostgres(ctx)
 	testcontainers.CleanupContainer(t, container)
 	require.NoError(t, err)
 
@@ -71,4 +64,49 @@ func createPostgres(t *testing.T, upTo int64) *pgxpool.Pool {
 		require.NoError(t, migrations.UpDB(ctx, db, zap.NewNop()))
 	}
 	return pool
+}
+
+// runPostgresAttempts is how many times a Postgres container is started
+// before the failure is reported.
+const runPostgresAttempts = 4
+
+// runPostgres starts a Postgres container, trying again when it fails to
+// start.
+//
+// The test binaries of one `go test` run share a testcontainers reaper,
+// which removes itself once no binary has been connected to it for a while.
+// A binary that starts a container just then finds the reaper on its way
+// out and fails. By the next attempt the old reaper has gone and a new one
+// is started.
+func runPostgres(ctx context.Context) (*tcpostgres.PostgresContainer, error) {
+	var errs []error
+	for attempt := range runPostgresAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, errors.Join(append(errs, ctx.Err())...)
+			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			}
+		}
+		container, err := tcpostgres.Run(ctx,
+			"postgres:16-alpine",
+			tcpostgres.WithDatabase(testPostgresDB),
+			tcpostgres.WithUsername(testPostgresUser),
+			tcpostgres.WithPassword(testPostgresPass),
+			testcontainers.WithWaitStrategy(
+				wait.ForLog("database system is ready to accept connections").
+					WithOccurrence(2).
+					WithStartupTimeout(30*time.Second),
+			),
+		)
+		if err == nil {
+			return container, nil
+		}
+		errs = append(errs, fmt.Errorf("attempt %d: %w", attempt+1, err))
+		// A container that was created and then failed is not left behind.
+		if container != nil {
+			_ = testcontainers.TerminateContainer(container)
+		}
+	}
+	return nil, errors.Join(errs...)
 }

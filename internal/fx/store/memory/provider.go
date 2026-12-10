@@ -31,6 +31,7 @@ import (
 	memupload "github.com/fil-forge/sprue/pkg/store/upload/memory"
 	uploaddiff "github.com/fil-forge/sprue/pkg/store/upload_diff"
 	memuploaddiff "github.com/fil-forge/sprue/pkg/store/upload_diff/memory"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"go.uber.org/fx"
 )
 
@@ -50,6 +51,7 @@ var Module = fx.Module("memory-store",
 		NewUploadDiffStore,
 		NewStorageProviderStore,
 		NewStripeStore,
+		NewStripePutRecorder,
 		NewSubscriptionStore,
 		NewUploadStore,
 	),
@@ -85,6 +87,12 @@ func NewAdminMetricsStore() metrics.Store {
 
 func NewStripeStore() stripe.Store {
 	return memstripe.New()
+}
+
+// NewStripePutRecorder stands in for the stripe tasks, which need the task
+// queues of the Postgres backend: it fails every put of a stripe piece.
+func NewStripePutRecorder() stripetask.PutRecorder {
+	return stripetask.Unavailable{}
 }
 
 func NewReplicaStore() replica.Store {

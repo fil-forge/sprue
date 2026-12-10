@@ -11,6 +11,7 @@ import (
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/sprue/internal/config"
 	"github.com/fil-forge/sprue/internal/migrations"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -76,6 +77,7 @@ var Module = fx.Module("postgres-store",
 		fx.Annotate(NewUploadDiffStore, fx.As(fx.Self()), fx.As(new(uploaddiff.Store))),
 		fx.Annotate(NewStorageProviderStore, fx.As(new(storageprovider.Store))),
 		fx.Annotate(NewStripeStore, fx.As(new(stripe.Store))),
+		fx.Annotate(stripetask.New, fx.As(new(stripetask.PutRecorder))),
 		fx.Annotate(NewSubscriptionStore, fx.As(new(subscription.Store))),
 		fx.Annotate(NewUploadStore, fx.As(new(upload.Store))),
 		NewTaskRunner,

@@ -19,6 +19,7 @@ import (
 	routing_policy_store "github.com/fil-forge/sprue/pkg/store/routing_policy/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storage_provider_store "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
+	"github.com/fil-forge/sprue/pkg/stripetask"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/invocation"
@@ -49,7 +50,7 @@ func newHTTPPutDeps(t *testing.T, nodeProvider piriclient.Provider, logger *zap.
 		metrics_store.NewSpaceStore(),
 		metrics_store.New(),
 	)
-	ch := NewHTTPPutConcludeHandler(router, nodeProvider, agentStore, blobReg, logger)
+	ch := NewHTTPPutConcludeHandler(router, nodeProvider, agentStore, blobReg, stripetask.Unavailable{}, logger)
 	return &httpPutDeps{
 		ch:            ch,
 		spStore:       spStore,
@@ -271,7 +272,9 @@ func TestResolveAllocationsLooksUpOnce(t *testing.T) {
 	}
 
 	counting := &countingAgentStore{Store: deps.agentStore}
-	puts, err := resolveAllocations(ctx, counting, conclusions, logger)
+	allocInvs, err := allocationsOf(ctx, counting, conclusions, logger)
+	require.NoError(t, err)
+	puts, err := resolveAllocations(allocInvs, conclusions, logger)
 	require.NoError(t, err)
 	require.Equal(t, 1, counting.batch, "one lookup for the whole batch")
 	require.Zero(t, counting.single, "no per-blob lookups")
