@@ -25,6 +25,7 @@ import (
 	routing_policy_store "github.com/fil-forge/sprue/pkg/store/routing_policy/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storage_provider_store "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
+	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	"github.com/fil-forge/ucantone/binding"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/did/key"
@@ -72,6 +73,7 @@ func newBlobRemoveTestDeps(t *testing.T, uploadService multikey.Issuer, logger *
 		agentStore,
 		blobReg,
 		replicaStore,
+		stripe_store.New(),
 		logger,
 	)
 	return &blobRemoveTestDeps{

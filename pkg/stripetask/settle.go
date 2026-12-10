@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -401,6 +403,29 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	slots, err := t.tasksOf(ctx, pending)
 	if err != nil {
 		return nil, err
+	}
+	// Each piece's turn on its node is taken before the node is asked to
+	// accept it, and kept until the piece's row commits, so a release of
+	// the same claim runs wholly before or wholly after. Turns are taken in
+	// subject order, so two stripes that share pieces never wait on each
+	// other.
+	turns := map[string][]byte{}
+	for _, piece := range pending.pieces {
+		var args bytes.Buffer
+		if err := (&PieceArgs{Space: pending.space.String(), Provider: piece.provider.String(), Digest: piece.digest}).MarshalCBOR(&args); err != nil {
+			return nil, broken("encoding piece arguments: %w", err)
+		}
+		turns[taskqueue.SpacePieceSubject(pending.space, piece.provider, piece.digest)] = args.Bytes()
+	}
+	for _, subject := range slices.Sorted(maps.Keys(turns)) {
+		if _, err := ex.Run(ctx, taskrunner.Spec{
+			Queue:   taskqueue.SpacePiece,
+			Subject: subject,
+			Action:  ActionAdd,
+			Args:    turns[subject],
+		}); err != nil {
+			return nil, fmt.Errorf("taking the turn of a piece: %w", err)
+		}
 	}
 	accepted := make([]*acceptedPiece, len(pending.pieces))
 	errs := make([]error, len(pending.pieces))

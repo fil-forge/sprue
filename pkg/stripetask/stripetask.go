@@ -18,6 +18,8 @@ import (
 	"github.com/fil-forge/sprue/pkg/piriclient"
 	"github.com/fil-forge/sprue/pkg/routing"
 	"github.com/fil-forge/sprue/pkg/store/agent"
+	blobregistry "github.com/fil-forge/sprue/pkg/store/blob_registry"
+	"github.com/fil-forge/sprue/pkg/store/replica"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
@@ -45,8 +47,15 @@ const (
 	// its pieces. It runs on [taskqueue.SpaceStripe], so it never runs while
 	// the same stripe is being accepted in the space.
 	ActionRemove = "remove"
+	// ActionAdd takes a piece's turn on its storage node in its space for
+	// the task that runs it, which is about to have the node accept the
+	// piece. It runs on [taskqueue.SpacePiece], only as the child of another
+	// task, so the piece is never accepted while its claim is being
+	// released, and waits behind a release that is being tried again.
+	ActionAdd = "add"
 	// ActionRelease asks a storage node to release a space's claim on a
-	// piece of a stripe that was removed. It runs on [taskqueue.SpacePiece].
+	// piece of a stripe that was removed, unless something else in the space
+	// still relies on the claim. It runs on [taskqueue.SpacePiece].
 	ActionRelease = "release"
 )
 
@@ -119,7 +128,10 @@ type Tasks struct {
 	router *routing.Service
 	nodes  piriclient.Provider
 	agent  agent.Store
-	log    *zap.Logger
+	// blobs and replicas say which nodes hold the space's plain blobs.
+	blobs    blobregistry.Store
+	replicas replica.Store
+	log      *zap.Logger
 }
 
 var (
@@ -130,8 +142,8 @@ var (
 
 // New registers the stripe tasks' handlers with runner, which must not have
 // started. id signs the /stripe/accept receipts.
-func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Service, nodes piriclient.Provider, agentStore agent.Store, logger *zap.Logger) (*Tasks, error) {
-	t := &Tasks{runner: runner, id: id, router: router, nodes: nodes, agent: agentStore, log: logger.Named("stripe")}
+func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Service, nodes piriclient.Provider, agentStore agent.Store, blobRegistry blobregistry.Store, replicaStore replica.Store, logger *zap.Logger) (*Tasks, error) {
+	t := &Tasks{runner: runner, id: id, router: router, nodes: nodes, agent: agentStore, blobs: blobRegistry, replicas: replicaStore, log: logger.Named("stripe")}
 	if err := runner.Handle(taskqueue.Stripe, ActionPut, recordPuts); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.Stripe, ActionPut, err)
 	}
@@ -143,6 +155,9 @@ func New(runner *taskrunner.Runner, id identity.Identity, router *routing.Servic
 	}
 	if err := runner.Handle(taskqueue.SpaceStripe, ActionRemove, remove); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpaceStripe, ActionRemove, err)
+	}
+	if err := runner.Handle(taskqueue.SpacePiece, ActionAdd, addPiece); err != nil {
+		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpacePiece, ActionAdd, err)
 	}
 	if err := runner.Handle(taskqueue.SpacePiece, ActionRelease, t.release, taskrunner.WithRetry(releaseRetry)); err != nil {
 		return nil, fmt.Errorf("registering %s.%s: %w", taskqueue.SpacePiece, ActionRelease, err)

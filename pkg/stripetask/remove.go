@@ -15,6 +15,8 @@ import (
 	ucanlib "github.com/fil-forge/libforge/ucan"
 	"github.com/fil-forge/sprue/pkg/piriclient"
 	"github.com/fil-forge/sprue/pkg/store/agent"
+	blobregistry "github.com/fil-forge/sprue/pkg/store/blob_registry"
+	"github.com/fil-forge/sprue/pkg/store/replica"
 	"github.com/fil-forge/sprue/pkg/taskqueue"
 	"github.com/fil-forge/ucantone/did"
 	edm "github.com/fil-forge/ucantone/errors/datamodel"
@@ -22,6 +24,7 @@ import (
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/invocation"
+	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 )
 
@@ -101,11 +104,15 @@ func remove(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]b
 // release is the [ActionRelease] handler. Its subject is the piece on its
 // storage node for the space.
 //
+// A release whose claim something in the space still relies on does nothing:
+// another stripe with the same piece on the node, or a blob with the same
+// bytes there. Whatever removes that queues or sends a release of its own.
+//
 // The node is shown the /stripe/remove invocation as the cause, and the
 // stripe record, which shows that the stripe the invocation names has the
 // piece. A node that cannot be reached is tried again. A node that refuses
 // is not: nothing a later attempt sends would differ.
-func (t *Tasks) release(ctx context.Context, _ *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+func (t *Tasks) release(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
 	var args ReleaseArgs
 	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decoding release arguments: %w", err))
@@ -133,6 +140,25 @@ func (t *Tasks) release(ctx context.Context, _ *taskrunner.Exec, task taskrunner
 	}
 	log := t.log.With(zap.Stringer("space", space), zap.Stringer("provider", provider),
 		zap.String("digest", digestutil.Format(args.Digest)))
+
+	var pieces int
+	if err := ex.DB().QueryRow(ctx, `
+		SELECT count(*) FROM stripe_piece WHERE space = $1 AND provider = $2 AND digest = $3
+	`, args.Space, args.Provider, digestutil.Format(args.Digest)).Scan(&pieces); err != nil {
+		return nil, fmt.Errorf("counting the pieces that rely on the claim: %w", err)
+	}
+	if pieces > 0 {
+		log.Debug("another stripe relies on the claim, not releasing")
+		return nil, nil
+	}
+	relied, err := t.blobReliesOn(ctx, space, provider, args.Digest)
+	if err != nil {
+		return nil, err
+	}
+	if relied {
+		log.Debug("a blob relies on the claim, not releasing")
+		return nil, nil
+	}
 
 	info, err := t.router.GetProviderInfo(ctx, provider)
 	if err != nil {
@@ -166,5 +192,44 @@ func (t *Tasks) release(ctx context.Context, _ *taskrunner.Exec, task taskrunner
 		log.Warn("failed to write agent message for a released stripe piece", zap.Error(err))
 	}
 	log.Debug("stripe piece released")
+	return nil, nil
+}
+
+// blobReliesOn reports whether a blob listed in the space has the digest and
+// is held by the provider, as its primary copy or as a replica. A blob whose
+// primary node cannot be told is taken to be on the provider: a claim left in
+// place can still be released, and one released in error cannot be restored.
+func (t *Tasks) blobReliesOn(ctx context.Context, space, provider did.DID, digest multihash.Multihash) (bool, error) {
+	reg, err := t.blobs.Get(ctx, space, digest)
+	if errors.Is(err, blobregistry.ErrEntryNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("getting blob registration: %w", err)
+	}
+	primary, err := agent.BlobProvider(ctx, t.agent, reg.Cause)
+	if err != nil {
+		t.log.Warn("failed to tell which node holds a blob, leaving the claim it may rely on",
+			zap.Stringer("space", space), zap.String("digest", digestutil.Format(digest)), zap.Error(err))
+		return true, nil
+	}
+	if primary == provider {
+		return true, nil
+	}
+	replicas, err := t.replicas.List(ctx, space, digest)
+	if err != nil {
+		return false, fmt.Errorf("listing replicas: %w", err)
+	}
+	for _, r := range replicas {
+		if r.Provider == provider && r.Status != replica.Failed {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// addPiece is the [ActionAdd] handler. It does nothing itself: the task that
+// runs it holds its subject until that task commits the piece's row.
+func addPiece(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) {
 	return nil, nil
 }

@@ -161,3 +161,19 @@ func clonePieces(pieces []stripe.Piece) []stripe.Piece {
 	}
 	return cloned
 }
+
+func (s *Store) HoldsPiece(ctx context.Context, space did.DID, provider did.DID, digest multihash.Multihash) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	for key, stored := range s.stripes {
+		if key.space != space {
+			continue
+		}
+		for _, piece := range stored.Pieces {
+			if piece.Provider == provider && bytes.Equal(piece.Digest, digest) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}

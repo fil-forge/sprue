@@ -32,6 +32,14 @@ type RemoveArgs struct {
 	Cause []byte `cborgen:"cause"`
 }
 
+// PieceArgs are the arguments of the [ActionAdd] task: the piece its subject
+// names.
+type PieceArgs struct {
+	Space    string `cborgen:"space"`
+	Provider string `cborgen:"provider"`
+	Digest   []byte `cborgen:"digest"`
+}
+
 // ReleaseArgs are the arguments of the [ActionRelease] task: the piece its
 // subject names, and what its storage node is shown.
 type ReleaseArgs struct {
