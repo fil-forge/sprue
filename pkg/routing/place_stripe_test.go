@@ -153,3 +153,27 @@ func TestPlaceStripeFollowsWeights(t *testing.T) {
 	require.InDelta(t, 1800, chosen[0], 80)
 	require.InDelta(t, 1000, chosen[2], 100)
 }
+
+func TestFailureDomain(t *testing.T) {
+	name := func(level uint64, path ...string) string {
+		t.Helper()
+		domain, ok := failureDomain(path, level)
+		require.True(t, ok)
+		return domain
+	}
+
+	// The same path down to the level is the same domain.
+	require.Equal(t, name(2, "us-east", "site-1", "enc-0", "disk-0"), name(2, "us-east", "site-1", "enc-0", "disk-1"))
+	// An enclosure's name is only unique within its site.
+	require.NotEqual(t, name(2, "us-east", "site-1", "enc-0"), name(2, "us-east", "site-2", "enc-0"))
+	// Entries that hold a separator do not run together.
+	require.NotEqual(t, name(1, "a\x00b", "c"), name(1, "a", "b\x00c"))
+	require.NotEqual(t, name(1, "a/b", "c"), name(1, "a", "b/c"))
+	require.NotEqual(t, name(1, "a%2Fb", "c"), name(1, "a/b", "c"))
+	// Entries are not resolved as a file path would be.
+	require.NotEqual(t, name(2, "a", "..", "c"), name(2, "b", "..", "c"))
+	require.Equal(t, "us-east/site-1/enc-0", name(2, "us-east", "site-1", "enc-0", "disk-0"))
+
+	_, ok := failureDomain([]string{"us-east", "site-1"}, 2)
+	require.False(t, ok)
+}

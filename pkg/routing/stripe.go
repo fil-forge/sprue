@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -73,9 +74,15 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 	}
 
 	// Whether the policy can hold the stripe at all is a question of its
-	// candidates, whichever of them are taking data now.
+	// candidates, whichever of them are taking data now. A candidate listed
+	// twice is still one node.
 	all := make([]stripeNode, 0, len(policy.Candidates))
+	listed := make(map[did.DID]struct{}, len(policy.Candidates))
 	for _, c := range policy.Candidates {
+		if _, ok := listed[c]; ok {
+			continue
+		}
+		listed[c] = struct{}{}
 		domain, ok := failureDomain(policy.Paths[c], *policy.Level)
 		if !ok {
 			log.Error("routing policy candidate has no failure domain at the policy's level", zap.Stringer("candidate", c))
@@ -127,11 +134,19 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 // failureDomain names the failure domain of a path at a level: the path down
 // to that level, since an enclosure's name is only unique within its site. It
 // reports false when the path does not reach the level.
+//
+// The name is the entries escaped and joined as a path, such as
+// "us-east/site-1/enc-0". Escaping keeps an entry that holds a "/" from
+// running into the next, so two different paths never give the same name.
 func failureDomain(path []string, level uint64) (string, bool) {
 	if uint64(len(path)) <= level {
 		return "", false
 	}
-	return strings.Join(path[:level+1], "\x00"), true
+	entries := make([]string, 0, level+1)
+	for _, entry := range path[:level+1] {
+		entries = append(entries, url.PathEscape(entry))
+	}
+	return strings.Join(entries, "/"), true
 }
 
 // stripeNode is a storage node that can take one slot of a stripe.
