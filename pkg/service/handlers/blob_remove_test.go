@@ -1,6 +1,8 @@
 package handlers_test
 
 import (
+	"context"
+	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"sync"
@@ -25,6 +27,7 @@ import (
 	routing_policy_store "github.com/fil-forge/sprue/pkg/store/routing_policy/memory"
 	spacediff_store "github.com/fil-forge/sprue/pkg/store/space_diff/memory"
 	storage_provider_store "github.com/fil-forge/sprue/pkg/store/storage_provider/memory"
+	"github.com/fil-forge/sprue/pkg/store/stripe"
 	stripe_store "github.com/fil-forge/sprue/pkg/store/stripe/memory"
 	"github.com/fil-forge/ucantone/binding"
 	"github.com/fil-forge/ucantone/did"
@@ -54,8 +57,19 @@ type blobRemoveTestDeps struct {
 	replicaStore  *replica_store.Store
 }
 
-func newBlobRemoveTestDeps(t *testing.T, uploadService multikey.Issuer, logger *zap.Logger) *blobRemoveTestDeps {
+// failingStripeStore is a stripe store that cannot be read.
+type failingStripeStore struct{ stripe.Store }
+
+func (failingStripeStore) HoldsPiece(context.Context, did.DID, did.DID, multihash.Multihash) (bool, error) {
+	return false, fmt.Errorf("stripe store is down")
+}
+
+func newBlobRemoveTestDeps(t *testing.T, uploadService multikey.Issuer, logger *zap.Logger, stripes ...stripe.Store) *blobRemoveTestDeps {
 	t.Helper()
+	var stripeStore stripe.Store = stripe_store.New()
+	if len(stripes) > 0 {
+		stripeStore = stripes[0]
+	}
 	spStore := storage_provider_store.New()
 	router := routing.NewService(spStore, routing_policy_store.New(), logger)
 	agentStore := agent_store.New()
@@ -73,7 +87,7 @@ func newBlobRemoveTestDeps(t *testing.T, uploadService multikey.Issuer, logger *
 		agentStore,
 		blobReg,
 		replicaStore,
-		stripe_store.New(),
+		stripeStore,
 		logger,
 	)
 	return &blobRemoveTestDeps{
@@ -317,6 +331,28 @@ func TestBlobRemoveHandler(t *testing.T) {
 
 		require.Len(t, primarySrv.Calls(), 1, "primary provider notified")
 		require.Len(t, replicaSrv.Calls(), 1, "replica provider notified")
+	})
+
+	t.Run("keeps the blob when its stripe pieces cannot be checked", func(t *testing.T) {
+		deps := newBlobRemoveTestDeps(t, uploadService, logger, failingStripeStore{stripe_store.New()})
+		space := testutil.RandomIssuer(t)
+		blob := blobcmds.Blob{Digest: testutil.RandomMultihash(t), Size: 1024}
+		storageProvider := testutil.RandomIssuer(t)
+		piri := newMockPiriReleaseServer(t, storageProvider, uploadService)
+		require.NoError(t, deps.spStore.Add(t.Context(), storageProvider.DID(), *testutil.Must(url.Parse(piri.srv.URL))(t), 100, nil,
+			releaseProviderProofs(t, storageProvider, uploadService)))
+		registerStoredBlob(t, deps, uploadService, storageProvider, space.DID(), blob)
+
+		inv := testutil.Must(blobcmds.Remove.Invoke(testutil.Alice, space.DID(),
+			&blobcmds.RemoveArguments{Digest: blob.Digest}, invocation.WithAudience(uploadService.DID())))(t)
+		req := execution.NewRequest(t.Context(), inv)
+		res := testutil.Must(execution.NewResponse(inv.Task().Link(), execution.WithIssuer(uploadService)))(t)
+		require.Error(t, deps.handler.Handler([]execution.Batch{{Request: req, Response: res}}))
+
+		// Nothing was released, and the removal can be sent again.
+		require.Empty(t, piri.calls)
+		_, err := deps.blobReg.Get(t.Context(), space.DID(), blob.Digest)
+		require.NoError(t, err, "the blob is still registered")
 	})
 
 	t.Run("unreachable provider does not fail the removal", func(t *testing.T) {

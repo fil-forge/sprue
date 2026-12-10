@@ -26,7 +26,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
-	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/fil-forge/ucantone/ucan/receipt"
 	"github.com/fil-forge/ucantone/validator"
 	"github.com/ipfs/go-cid"
@@ -117,7 +116,7 @@ var ErrUnavailable = errors.New("stripes need the postgres storage backend")
 // PutRecorder records the concluded puts of a pending stripe.
 type PutRecorder interface {
 	// RecordPuts records what each put's receipt reports for its slot of the stripe
-	// that the /stripe/add task add allocated. The first report for a slot
+	// that the /stripe/add task named by add allocated. The first report for a slot
 	// stands, and a stripe that is no longer pending records nothing. A
 	// report is recorded only when its receipt is for the put issued for
 	// the slot and is signed by that put's issuer.
@@ -329,7 +328,7 @@ func (t *Tasks) recordPuts(ctx context.Context, ex *taskrunner.Exec, task taskru
 	// finds the stripe so, which is how a client has a stripe settled again
 	// after its attempts ran out.
 	var acceptArgs bytes.Buffer
-	if err := (&AcceptArgs{}).MarshalCBOR(&acceptArgs); err != nil {
+	if err := (&AcceptArgs{Accept: pending.accept.String()}).MarshalCBOR(&acceptArgs); err != nil {
 		return nil, fmt.Errorf("encoding accept arguments: %w", err)
 	}
 	accept, err := ex.Submit(ctx, taskrunner.Spec{Queue: taskqueue.Stripe, Subject: task.Subject, Action: ActionAccept, Args: acceptArgs.Bytes()})
@@ -352,13 +351,7 @@ func verifyPut(ctx context.Context, put ucan.Invocation, encoded []byte) (ucan.R
 	if rcpt.Issuer() != put.Issuer() {
 		return nil, fmt.Errorf("receipt is issued by %s, the put by %s", rcpt.Issuer(), put.Issuer())
 	}
-	// A receipt is an /ucan/assert/receipt invocation on the wire; verify its
-	// signature as one.
-	rcptInv, err := invocation.Decode(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("decoding receipt: %w", err)
-	}
-	if err := validator.ValidateToken(ctx, rcptInv); err != nil {
+	if err := validator.ValidateReceipt(ctx, rcpt); err != nil {
 		return nil, fmt.Errorf("verifying receipt: %w", err)
 	}
 	return rcpt, nil

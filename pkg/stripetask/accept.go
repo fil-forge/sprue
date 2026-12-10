@@ -310,20 +310,21 @@ func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	if pending == nil {
 		return nil, nil
 	}
+	var args AcceptArgs
+	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
+		return nil, taskrunner.Permanent(fmt.Errorf("decoding accept arguments: %w", err))
+	}
+	// A task queued for a stripe that was forgotten is not for the stripe
+	// its /stripe/add was allocated again for, whatever has become of that
+	// one.
+	if args.Accept != pending.accept.String() {
+		return nil, nil
+	}
 	if pending.settled {
 		return pending.outcome, nil
 	}
 	if pending.outcome != nil {
 		return t.publish(ctx, ex, task.Subject, pending, pending.outcome)
-	}
-	var args AcceptArgs
-	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
-		return nil, taskrunner.Permanent(fmt.Errorf("decoding accept arguments: %w", err))
-	}
-	// The deadline of a stripe that was forgotten is not the deadline of the
-	// stripe its /stripe/add was allocated again for.
-	if args.Expire && args.Accept != pending.accept.String() {
-		return nil, nil
 	}
 	log := t.log.With(zap.Stringer("cause", add), zap.Stringer("space", pending.space))
 	complete := true
@@ -461,11 +462,16 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 	if err := ex.Write(ctx, `UPDATE stripe_pending SET settled_at = NOW() WHERE task = $1`, subject); err != nil {
 		return nil, err
 	}
+	var forgetArgs bytes.Buffer
+	if err := (&ForgetArgs{Accept: pending.accept.String()}).MarshalCBOR(&forgetArgs); err != nil {
+		return nil, fmt.Errorf("encoding forget arguments: %w", err)
+	}
 	forget := forgetAt(pending, time.Now())
 	if _, err := ex.Submit(ctx, taskrunner.Spec{
 		Queue:     taskqueue.Stripe,
 		Subject:   subject,
 		Action:    ActionForget,
+		Args:      forgetArgs.Bytes(),
 		NotBefore: &forget,
 	}); err != nil {
 		return nil, fmt.Errorf("submitting %s: %w", ActionForget, err)
@@ -475,9 +481,8 @@ func (t *Tasks) publish(ctx context.Context, ex *taskrunner.Exec, subject string
 
 // forgetAt is when a stripe settled at now is no longer kept. Two things
 // need its row until then. The /stripe/add can be delivered again until it
-// expires, for which the row is kept [SettledRetention] at most. And a put
-// can be concluded for as long as an upload address takes bytes, and is known
-// for a stripe's put by the row.
+// expires. And a put can be concluded for as long as an upload address takes
+// bytes, and is known for a stripe's put by the row.
 func forgetAt(pending *pendingStripe, now time.Time) time.Time {
 	at := replayableUntil(pending, now)
 	if pending.expires.After(at) {
@@ -487,9 +492,11 @@ func forgetAt(pending *pendingStripe, now time.Time) time.Time {
 }
 
 // replayableUntil is when the /stripe/add of a stripe settled at now can no
-// longer be answered again from its row.
+// longer be answered again from its row: when it expires. An add is refused
+// unless it expires within [MaxAddValidity], which is the answer for a row
+// whose add cannot be read.
 func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
-	latest := now.Add(SettledRetention)
+	latest := now.Add(MaxAddValidity + AddValiditySkew)
 	added, err := container.Decode(pending.cause)
 	if err != nil {
 		return latest
@@ -498,10 +505,8 @@ func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
 		if inv.Command() != stripecmds.Add.Command {
 			continue
 		}
-		if exp := inv.Expiration(); exp != nil {
-			if expires := time.Unix(int64(*exp), 0); expires.Before(latest) {
-				return expires
-			}
+		if exp := inv.Expiration(); exp != nil && int64(*exp) < latest.Unix() {
+			return time.Unix(int64(*exp), 0)
 		}
 	}
 	return latest
@@ -510,7 +515,15 @@ func replayableUntil(pending *pendingStripe, now time.Time) time.Time {
 // forget is the [ActionForget] handler. Its subject is the stripe's
 // /stripe/add task link.
 func forget(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
-	return nil, ex.Write(ctx, `DELETE FROM stripe_pending WHERE task = $1 AND settled_at IS NOT NULL`, task.Subject)
+	var args ForgetArgs
+	if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
+		return nil, taskrunner.Permanent(fmt.Errorf("decoding forget arguments: %w", err))
+	}
+	// The row of a stripe the same /stripe/add was allocated again for is
+	// not this task's to delete.
+	return nil, ex.Write(ctx, `
+		DELETE FROM stripe_pending WHERE task = $1 AND accept = $2 AND settled_at IS NOT NULL
+	`, task.Subject, args.Accept)
 }
 
 // decide works out how the stripe's /stripe/accept ends, accepting the
