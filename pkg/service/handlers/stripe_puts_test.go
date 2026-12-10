@@ -495,6 +495,79 @@ func TestStripeAccept(t *testing.T) {
 		}
 	})
 
+	t.Run("fails with StripeExists, and releases what was accepted, when another add stores the stripe between attempts", func(t *testing.T) {
+		w := newStripePutWorld(t, 6)
+		first := w.addStripe(t, stripecmds.Copies(3), 1024)
+		down := w.nodes[first.slots[2].provider]
+		down.unavailable.Store(1 << 20)
+		digest := testutil.RandomMultihash(t)
+		digests := []multihash.Multihash{digest, digest, digest}
+
+		// Two nodes accept, the third is out of reach, and the stripe
+		// stays pending.
+		conclusions := make([]Conclusion, 3)
+		for slot := range conclusions {
+			conclusions[slot] = w.put(t, first, slot, digest)
+		}
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		meta, err := w.conclude.Handler(short, conclusions)
+		require.NoError(t, err)
+		require.Nil(t, meta)
+
+		// The same data is added again, to nodes that can be reached, and
+		// stored.
+		var second stripeAddResult
+		for range 20 {
+			second = w.addStripe(t, stripecmds.Copies(3), 1024)
+			reachable := true
+			for _, slot := range second.slots {
+				reachable = reachable && slot.provider != first.slots[2].provider
+			}
+			if reachable {
+				break
+			}
+		}
+		held := w.accepted(t, second, w.putAll(t, second, digests))
+
+		// The first stripe's next attempt finds the space holds the stripe.
+		subject := taskqueue.StripeSubject(first.inv.Task().Link())
+		var rcpt ucan.Receipt
+		require.Eventually(t, func() bool {
+			_, err := w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionAccept)
+			require.NoError(t, err)
+			rcpt, err = w.agentStore.GetReceipt(ctx, first.accInv.Task().Link())
+			return err == nil
+		}, 60*time.Second, 100*time.Millisecond, "the first stripe is settled")
+		require.Equal(t, stripecmds.StripeExistsErrorName,
+			w.refused(t, first, container.New(container.WithReceipts(rcpt))))
+
+		// The first stripe's nodes are asked to release the piece, but for
+		// the ones the stored stripe has its pieces on.
+		stored, err := w.stripes.Get(ctx, w.space.DID(), held.Stripe)
+		require.NoError(t, err)
+		require.Equal(t, second.inv.Task().Link(), stored.Cause)
+		relied := map[did.DID]bool{}
+		for _, slot := range second.slots {
+			relied[slot.provider] = true
+		}
+		want := 0
+		for _, slot := range first.slots {
+			if !relied[slot.provider] {
+				want++
+			}
+		}
+		require.NotZero(t, want)
+		down.unavailable.Store(0)
+		for node, rels := range w.awaitReleases(t, want) {
+			require.False(t, relied[node], "a node the stored stripe relies on keeps its claim")
+			require.Len(t, rels, 1)
+			require.Equal(t, first.accInv.Task().Link(), rels[0].args.Cause)
+			require.NotNil(t, rels[0].receipt)
+			require.Equal(t, rcpt.Link(), rels[0].receipt.Link())
+		}
+	})
+
 	t.Run("tries again when a node cannot be reached", func(t *testing.T) {
 		w := newStripePutWorld(t, 3)
 		add := w.addStripe(t, stripecmds.Copies(3), 1024)
