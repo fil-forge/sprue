@@ -475,7 +475,7 @@ func TestStripeAccept(t *testing.T) {
 		subject := taskqueue.StripeSubject(add.inv.Task().Link())
 		var due map[string][]taskrunner.TaskID
 		require.Eventually(t, func() bool {
-			due, err = w.runner.Expedite(ctx, taskqueue.Stripe, subject, stripetask.ActionAccept)
+			due, err = w.runner.Pending(ctx, taskqueue.Stripe, []string{subject}, taskrunner.WithActions(stripetask.ActionAccept))
 			require.NoError(t, err)
 			return len(due[subject]) == 2
 		}, 10*time.Second, 50*time.Millisecond, "the deadline and the task the puts caused")
