@@ -89,6 +89,9 @@ CREATE TABLE stripe_piece (
 -- pieces that rely on one storage node's claim, which are counted before the
 -- claim is released.
 CREATE INDEX stripe_piece_claim ON stripe_piece (space, digest, provider);
+
+-- The stripes with a piece on a node, for repair when the node is lost.
+CREATE INDEX stripe_piece_provider ON stripe_piece (provider, space, stripe);
 -- +goose StatementEnd
 
 -- +goose Down
