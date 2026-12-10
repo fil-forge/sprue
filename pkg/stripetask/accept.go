@@ -351,6 +351,13 @@ func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 			out = failed(stripecmds.StripeExpiredErrorName, "the stripe could not be completed by its deadline")
 		case f.permanent:
 			return nil, taskrunner.Permanent(err)
+		case task.Attempt >= acceptRetry.Attempts-1:
+			// A node that has not answered in any attempt is not waited for
+			// until the deadline: the client learns now that the write
+			// failed, and tries again on nodes chosen afresh.
+			log.Warn("giving up on a stripe with a storage node that did not answer", zap.Error(err))
+			t.reject(ctx, pending, allSlots, log)
+			out = failed(stripecmds.PieceNotAcceptedErrorName, "a storage node did not answer the accept of its piece")
 		default:
 			return nil, err
 		}

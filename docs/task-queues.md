@@ -100,8 +100,8 @@ receipt either way. The stripe is settled when it ends.
 - **Arguments (`AcceptArgs`):**
   - `expire`: true for the deadline. A stripe with a slot that still has no
     report is then given up on. One with every slot reported is accepted as
-    usual, which is how a stripe whose earlier attempts ran out is tried once
-    more, and it is given up on only if that fails too.
+    usual, which is how a stripe whose earlier attempts ended in an error is
+    tried once more, and it is given up on only if that fails too.
   - `accept`: the link of the `/stripe/accept` task of the stripe the task
     was queued for. A task that names another
     stripe's task does nothing.
@@ -110,7 +110,8 @@ receipt either way. The stripe is settled when it ends.
 - **Timing:** the deadline runs at the latest expiry of the stripe's upload
   addresses plus five minutes.
 - **Retries:** 8 attempts, from 1 second up to a minute apart, when a storage
-  node or the agent store cannot be reached.
+  node or the agent store cannot be reached. A stripe with a node that has
+  not answered in any of them fails with `PieceNotAccepted`.
 - **Runs as children:** `queue-space-stripe.hold` for the stripe's turn in its
   space, then `queue-space-node-piece.add` for each piece's turn on its node.
 - **Queues:** `queue-space-node-piece.release` for every piece with a digest, when
