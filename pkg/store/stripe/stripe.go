@@ -1,4 +1,4 @@
-// Package stripe stores the stripes of each space: those being added, whose
+// Package stripe reads the stripes of each space: those being added, whose
 // pieces are not all accepted yet, and the complete ones, with the storage
 // node that holds each piece.
 package stripe
@@ -15,26 +15,13 @@ import (
 )
 
 const (
-	PendingExistsErrorName   = "PendingStripeExists"
 	PendingNotFoundErrorName = "PendingStripeNotFound"
-	SlotNotFoundErrorName    = "StripeSlotNotFound"
-	PieceAcceptedErrorName   = "StripePieceAccepted"
-	IncompleteErrorName      = "StripeIncomplete"
 	StripeNotFoundErrorName  = "StripeNotFound"
 )
 
 var (
-	// ErrPendingExists indicates a pending stripe is already stored for the task.
-	ErrPendingExists = errors.New(PendingExistsErrorName, "pending stripe already exists")
 	// ErrPendingNotFound indicates no pending stripe is stored for the task.
 	ErrPendingNotFound = errors.New(PendingNotFoundErrorName, "pending stripe not found")
-	// ErrSlotNotFound indicates the pending stripe has no such slot.
-	ErrSlotNotFound = errors.New(SlotNotFoundErrorName, "stripe has no such slot")
-	// ErrPieceAccepted indicates the slot's piece was already accepted with a
-	// different digest.
-	ErrPieceAccepted = errors.New(PieceAcceptedErrorName, "piece already accepted with a different digest")
-	// ErrIncomplete indicates the pending stripe has pieces not yet accepted.
-	ErrIncomplete = errors.New(IncompleteErrorName, "stripe has pieces that are not accepted")
 	// ErrStripeNotFound indicates the space holds no such stripe.
 	ErrStripeNotFound = errors.New(StripeNotFoundErrorName, "stripe not found")
 )
@@ -73,16 +60,6 @@ type Pending struct {
 	Pieces []Piece
 }
 
-// Complete reports whether every piece is accepted.
-func (p Pending) Complete() bool {
-	for _, piece := range p.Pieces {
-		if piece.Digest == nil {
-			return false
-		}
-	}
-	return true
-}
-
 // Stripe is a complete stripe a space holds.
 type Stripe struct {
 	// Space that holds the stripe.
@@ -99,27 +76,12 @@ type Stripe struct {
 	InsertedAt time.Time
 }
 
+// Store reads the stripes of each space. The stripe tasks write them, each
+// in its turn on a task queue, so nothing here does.
 type Store interface {
-	// AddPending stores a stripe being added. May return [ErrPendingExists].
-	AddPending(ctx context.Context, pending Pending) error
 	// GetPending returns the pending stripe of a `/stripe/add` task. May
 	// return [ErrPendingNotFound].
 	GetPending(ctx context.Context, task cid.Cid) (Pending, error)
-	// AcceptPiece records the digest a slot's piece was accepted with, and
-	// returns the pending stripe as it then stands. Accepting a slot again
-	// with the same digest changes nothing. May return [ErrPendingNotFound],
-	// [ErrSlotNotFound] or [ErrPieceAccepted].
-	AcceptPiece(ctx context.Context, task cid.Cid, slot int, digest multihash.Multihash) (Pending, error)
-	// RemovePending deletes a pending stripe and returns it as it stood. May
-	// return [ErrPendingNotFound].
-	RemovePending(ctx context.Context, task cid.Cid) (Pending, error)
-	// Complete turns a pending stripe whose pieces are all accepted into a
-	// stripe of its space, identified by the link of the given record, and
-	// deletes the pending stripe. If the space already holds that stripe, the
-	// stored stripe and its placement are kept as they are. It returns the
-	// stripe the space holds, and whether this call stored it. May return
-	// [ErrPendingNotFound] or [ErrIncomplete].
-	Complete(ctx context.Context, task cid.Cid, stripe cid.Cid, record []byte) (Stripe, bool, error)
 	// Get returns a stripe a space holds. May return [ErrStripeNotFound].
 	Get(ctx context.Context, space did.DID, stripe cid.Cid) (Stripe, error)
 	// HasPiece reports whether a stripe the space holds has a piece with the
@@ -128,7 +90,4 @@ type Store interface {
 	// HoldsPiece reports whether a stripe the space holds has a piece with
 	// the digest on the provider.
 	HoldsPiece(ctx context.Context, space did.DID, provider did.DID, digest multihash.Multihash) (bool, error)
-	// Remove deletes a stripe from a space and returns it as it stood. May
-	// return [ErrStripeNotFound].
-	Remove(ctx context.Context, space did.DID, stripe cid.Cid) (Stripe, error)
 }

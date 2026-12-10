@@ -1,11 +1,11 @@
 package handlers_test
 
 import (
+	"bytes"
 	"context"
 	"net/http/httptest"
 	"net/url"
 	"testing"
-	"time"
 
 	"github.com/fil-forge/libforge/attestation/didmailto"
 	accesscmds "github.com/fil-forge/libforge/commands/access"
@@ -13,7 +13,6 @@ import (
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	contentcmds "github.com/fil-forge/libforge/commands/content"
 	indexcmds "github.com/fil-forge/libforge/commands/index"
-	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/sprue/internal/testutil"
 	"github.com/fil-forge/sprue/pkg/indexerclient"
@@ -34,6 +33,7 @@ import (
 	"github.com/fil-forge/ucantone/ucan/invocation"
 	"github.com/fil-forge/ucantone/validator"
 	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 )
@@ -95,6 +95,18 @@ func invokeIndexAdd(
 	res, err := execution.NewResponse(req.Invocation().Task().Link(), execution.WithIssuer(uploadService))
 	require.NoError(t, err)
 	return req, res
+}
+
+// pieceHolder is a stripe store in which one space holds a stripe with a
+// piece of one digest.
+type pieceHolder struct {
+	stripe.Store
+	space  did.DID
+	digest multihash.Multihash
+}
+
+func (h pieceHolder) HasPiece(_ context.Context, space did.DID, digest multihash.Multihash) (bool, error) {
+	return space == h.space && bytes.Equal(digest, h.digest), nil
 }
 
 func TestIndexAddHandler(t *testing.T) {
@@ -204,25 +216,9 @@ func TestIndexAddHandler(t *testing.T) {
 		space := testutil.RandomIssuer(t)
 		require.NoError(t, consumerStore.Add(ctx, uploadService.DID(), space.DID(), aliceAccount, "sub-1", testutil.RandomCID(t)))
 
-		// The index is a copy in a stripe of the space, and no blob.
+		// The index is a piece of a stripe of the space, and no blob.
 		indexCID := testutil.RandomCID(t)
-		stripes := stripe_store.New()
-		pending := stripe.Pending{
-			Task:     testutil.RandomCID(t),
-			Space:    space.DID(),
-			Accept:   testutil.RandomCID(t),
-			Scheme:   stripecmds.Copies(2),
-			Size:     512,
-			Deadline: time.Now().Add(time.Hour),
-		}
-		for range 2 {
-			pending.Pieces = append(pending.Pieces, stripe.Piece{Provider: testutil.RandomDID(t), Allocation: testutil.RandomCID(t)})
-		}
-		require.NoError(t, stripes.AddPending(ctx, pending))
-		for slot := range pending.Pieces {
-			_, err := stripes.AcceptPiece(ctx, pending.Task, slot, indexCID.Hash())
-			require.NoError(t, err)
-		}
+		stripes := pieceHolder{space: space.DID(), digest: indexCID.Hash()}
 
 		indexerIdent := identity.Identity{Issuer: testutil.RandomMultikeyIssuer(t)}
 		indexerSrv := newMockIndexerServer(t, indexerIdent, uploadService, &assertcmds.IndexOK{})
@@ -238,11 +234,6 @@ func TestIndexAddHandler(t *testing.T) {
 			return err
 		}
 
-		// The pieces of a stripe that is still pending are not the space's.
-		require.ErrorIs(t, add(space, retrievalAuth), indexcmds.ErrIndexNotFound)
-
-		_, _, err = stripes.Complete(ctx, pending.Task, testutil.RandomCID(t), []byte("record"))
-		require.NoError(t, err)
 		require.NoError(t, add(space, retrievalAuth))
 
 		// Another space does not hold the stripe.
