@@ -576,6 +576,15 @@ func (t *Tasks) decide(ctx context.Context, ex *taskrunner.Exec, add cid.Cid, pe
 	if err != nil {
 		return nil, fmt.Errorf("taking the stripe's turn: %w", err)
 	}
+	if len(held) > 0 && pending.accepting {
+		// Another add stored the stripe between attempts of this one, after
+		// nodes had been asked to accept its pieces. Failing is what has the
+		// claims they took released, where the stored stripe does not rely
+		// on them.
+		log.Debug("space came to hold the stripe while its pieces were being accepted")
+		t.reject(ctx, pending, allSlots, log)
+		return failed(stripecmds.StripeExistsErrorName, "the space came to hold the stripe from another add"), nil
+	}
 	if len(held) > 0 {
 		// The space holds the stripe: the pieces it holds stay, and the new
 		// ones are not wanted.
