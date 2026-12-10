@@ -339,17 +339,17 @@ func (t *Tasks) accept(ctx context.Context, ex *taskrunner.Exec, task taskrunner
 	case complete:
 		out, err = t.decide(ctx, ex, add, pending, log)
 		var f *fault
-		permanent := errors.As(err, &f) && f.permanent
 		switch {
 		case err == nil:
-		case args.Expire && (permanent || task.Attempt >= acceptRetry.Attempts-1):
-			// Past its deadline a stripe is not left pending for an error
-			// that has outlasted every attempt, whatever the error. Nothing
-			// runs for the stripe after this task.
+		case !errors.As(err, &f):
+			return nil, err
+		case args.Expire && (f.permanent || task.Attempt >= acceptRetry.Attempts-1):
+			// Past its deadline a stripe is not left pending for a fault
+			// that has outlasted every attempt.
 			log.Warn("giving up on a stripe that could not be settled by its deadline", zap.Error(err))
 			t.reject(ctx, pending, allSlots, log)
 			out = failed(stripecmds.StripeExpiredErrorName, "the stripe could not be completed by its deadline")
-		case permanent:
+		case f.permanent:
 			return nil, taskrunner.Permanent(err)
 		case f != nil && task.Attempt >= acceptRetry.Attempts-1:
 			// A node that has not answered in any attempt is not waited for
