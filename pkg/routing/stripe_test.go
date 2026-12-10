@@ -148,4 +148,55 @@ func TestSelectStripeProviders(t *testing.T) {
 		_, err := f.svc.SelectStripeProviders(ctx, f.space, 3, 1, routing.WithExclusions(f.nodes[0], f.nodes[1]))
 		require.ErrorIs(t, err, routing.ErrCandidateUnavailable)
 	})
+
+	t.Run("chooses only the slots that placed nodes do not hold", func(t *testing.T) {
+		// Five nodes to an enclosure leave two spare in each, so both lost
+		// slots can be replaced where they were.
+		f := newStripeFixture(t, 4, 5, 100)
+		first, err := f.svc.SelectStripeProviders(ctx, f.space, 12, 4)
+		require.NoError(t, err)
+
+		// The nodes of slots 0 and 5 failed: they are excluded, and the rest
+		// keep their slots.
+		var kept []did.DID
+		for slot, s := range first {
+			if slot != 0 && slot != 5 {
+				kept = append(kept, s.ID)
+			}
+		}
+		for range 20 {
+			replaced, err := f.svc.SelectStripeProviders(ctx, f.space, 12, 4,
+				routing.WithPlaced(kept...), routing.WithExclusions(first[0].ID, first[5].ID))
+			require.NoError(t, err)
+			require.Len(t, replaced, 2)
+
+			seen := map[did.DID]bool{first[0].ID: true, first[5].ID: true}
+			perEnclosure := map[string]int{}
+			for _, id := range kept {
+				seen[id] = true
+				perEnclosure[f.enclosure[id]]++
+			}
+			for _, s := range replaced {
+				require.False(t, seen[s.ID], "node %s was placed or excluded", s.ID)
+				seen[s.ID] = true
+				perEnclosure[f.enclosure[s.ID]]++
+			}
+			require.Equal(t, map[string]int{"enc-0": 3, "enc-1": 3, "enc-2": 3, "enc-3": 3}, perEnclosure)
+		}
+	})
+
+	t.Run("fails when a node is placed twice", func(t *testing.T) {
+		f := newStripeFixture(t, 3, 2, 100)
+		_, err := f.svc.SelectStripeProviders(ctx, f.space, 3, 3, routing.WithPlaced(f.nodes[0], f.nodes[0]))
+		require.ErrorContains(t, err, "placed twice")
+	})
+
+	t.Run("fails as unavailable when no node is left for a lost slot", func(t *testing.T) {
+		f := newStripeFixture(t, 3, 1, 100)
+		first, err := f.svc.SelectStripeProviders(ctx, f.space, 3, 1)
+		require.NoError(t, err)
+		_, err = f.svc.SelectStripeProviders(ctx, f.space, 3, 1,
+			routing.WithPlaced(first[1].ID, first[2].ID), routing.WithExclusions(first[0].ID))
+		require.ErrorIs(t, err, routing.ErrCandidateUnavailable)
+	})
 }

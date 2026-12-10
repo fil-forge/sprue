@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -37,6 +38,9 @@ var (
 // as the domains allow. perDomain is m for a Reed-Solomon stripe and 1 for
 // copies.
 //
+// With [WithPlaced], the nodes named keep the slots they hold, and only the
+// remaining slots are chosen and returned, by the same rule.
+//
 // It returns [ErrNoRoutingPolicy] if the space has no routing policy, and
 // [ErrInsufficientFailureDomains] if the policy sets no level or its
 // candidates cannot hold the stripe. When the policy could hold the stripe
@@ -48,8 +52,13 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 		option(cfg)
 	}
 	log := s.logger.With(zap.Stringer("space", space), zap.Int("slots", slots), zap.Int("perDomain", perDomain))
-	if slots < 1 || perDomain < 1 {
-		return nil, fmt.Errorf("placing a stripe of %d slots with %d to a domain", slots, perDomain)
+	if slots < 1 || perDomain < 1 || len(cfg.placed) > slots {
+		return nil, fmt.Errorf("placing a stripe of %d slots with %d to a domain and %d placed", slots, perDomain, len(cfg.placed))
+	}
+	for i, p := range cfg.placed {
+		if slices.Contains(cfg.placed[:i], p) {
+			return nil, fmt.Errorf("placing a stripe with node %s placed twice", p)
+		}
 	}
 
 	ref, err := s.policyStore.GetSpacePolicy(ctx, space)
@@ -90,7 +99,7 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 		}
 		all = append(all, stripeNode{domain: domain, weight: 1})
 	}
-	if _, ok := placeStripe(all, slots, perDomain, firstOf); !ok {
+	if _, ok := placeStripe(all, nil, slots, perDomain, firstOf); !ok {
 		log.Warn("routing policy cannot hold the stripe", zap.Int("candidates", len(all)))
 		return nil, ErrInsufficientFailureDomains
 	}
@@ -102,7 +111,17 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 	}
 	providers = filterToCandidates(providers, policy.Candidates)
 	providers = filterExcludedProviders(providers, cfg.exclusions)
+	providers = filterExcludedProviders(providers, cfg.placed)
 	providers = filterZeroWeightProviders(providers)
+
+	held := make([]string, 0, len(cfg.placed))
+	for _, p := range cfg.placed {
+		domain, ok := failureDomain(policy.Paths[p], *policy.Level)
+		if !ok {
+			return nil, fmt.Errorf("placed node %s has no failure domain in the routing policy", p)
+		}
+		held = append(held, domain)
+	}
 
 	var available []storageprovider.Record
 	var nodes []stripeNode
@@ -114,13 +133,13 @@ func (s *Service) SelectStripeProviders(ctx context.Context, space did.DID, slot
 		available = append(available, p)
 		nodes = append(nodes, stripeNode{domain: domain, weight: uint64(p.Weight)})
 	}
-	placed, ok := placeStripe(nodes, slots, perDomain, weightedRandomInt)
+	placed, ok := placeStripe(nodes, held, slots, perDomain, weightedRandomInt)
 	if !ok {
 		log.Warn("too few of the routing policy's candidates are available to hold the stripe", zap.Int("available", len(nodes)))
 		return nil, ErrCandidateUnavailable
 	}
 
-	selected := make([]StorageProviderInfo, 0, slots)
+	selected := make([]StorageProviderInfo, 0, len(placed))
 	for _, i := range placed {
 		selected = append(selected, StorageProviderInfo{
 			ID:       available[i].Provider,
@@ -159,29 +178,47 @@ type stripeNode struct {
 // indexes in nodes, in slot order. It reports false when the nodes cannot
 // hold the stripe with no more than perDomain slots to a domain.
 //
+// held names the domain of each slot that already has a node, one entry for
+// each. Those slots count against their domains, and nodes are chosen for the
+// rest only.
+//
 // Each slot goes to a domain that has the fewest slots so far among those
 // with room and a node to spare, so the slots end up as even across the
 // domains as the domains allow. pick chooses among weights: it picks among
 // such domains by the total weight of their spare nodes, then among the
 // domain's spare nodes by weight.
-func placeStripe(nodes []stripeNode, slots int, perDomain int, pick func(weights []uint64) int) ([]int, bool) {
+func placeStripe(nodes []stripeNode, held []string, slots int, perDomain int, pick func(weights []uint64) int) ([]int, bool) {
 	type domain struct {
 		spare  []int // indexes in nodes not yet given a slot
 		placed int
 	}
 	var order []string
 	domains := map[string]*domain{}
-	for i, n := range nodes {
-		d, ok := domains[n.domain]
+	get := func(name string) *domain {
+		d, ok := domains[name]
 		if !ok {
 			d = &domain{}
-			domains[n.domain] = d
-			order = append(order, n.domain)
+			domains[name] = d
+			order = append(order, name)
 		}
+		return d
+	}
+	for i, n := range nodes {
+		d := get(n.domain)
 		d.spare = append(d.spare, i)
 	}
+	for _, name := range held {
+		d := get(name)
+		d.placed++
+		// The slots held already break the rule, and no choice for the rest
+		// mends it.
+		if d.placed > perDomain {
+			return nil, false
+		}
+	}
 
-	placed := make([]int, 0, slots)
+	slots -= len(held)
+	placed := make([]int, 0, max(slots, 0))
 	for len(placed) < slots {
 		// The domains with room, a spare node, and the fewest slots so far.
 		var open []*domain

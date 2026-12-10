@@ -33,6 +33,7 @@ var ErrCandidateUnavailable = errors.New(CandidateUnavailableErrorName, "no stor
 
 type selectCfg struct {
 	exclusions []did.DID
+	placed     []did.DID
 }
 
 type SelectOption func(*selectCfg)
@@ -42,6 +43,15 @@ type SelectOption func(*selectCfg)
 func WithExclusions(providers ...did.DID) SelectOption {
 	return func(cfg *selectCfg) {
 		cfg.exclusions = append(cfg.exclusions, providers...)
+	}
+}
+
+// WithPlaced tells [Service.SelectStripeProviders] which storage providers
+// already hold slots of the stripe. They keep their slots, count against
+// their failure domains, and are not chosen again.
+func WithPlaced(providers ...did.DID) SelectOption {
+	return func(cfg *selectCfg) {
+		cfg.placed = append(cfg.placed, providers...)
 	}
 }
 
