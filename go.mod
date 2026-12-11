@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/docker/docker v28.5.2+incompatible
-	github.com/exaring/otelpgx v0.13.0
+	github.com/exaring/otelpgx v0.14.0
 	github.com/fil-forge/libforge v0.0.0-20261210101038-816683136ac9
 	github.com/fil-forge/ucantone v0.0.0-20261209183909-6c6fa904d463
 	github.com/google/uuid v1.6.0
