@@ -8,8 +8,8 @@ github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyU
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
 github.com/alanshaw/dag-json-gen v0.0.11 h1:QJRnj9LeHlHtMnrJ1rY2czINHIfun7jmzA/MbWU5drs=
 github.com/alanshaw/dag-json-gen v0.0.11/go.mod h1:v1YBZcS4B355MqxtyQr+fGNbEhm0CzHd+gOqOO/MZ+I=
-github.com/aws/aws-sdk-go-v2 v1.51.3 h1:14CcycgaTGjTgoz1PMQKpPQzZek+nYAOEjS5D4FwIck=
-github.com/aws/aws-sdk-go-v2 v1.51.3/go.mod h1:vEBE0Fa9dZbcbdV0CEo4AsVPH1yq5N7/J0ATL+cNrr8=
+github.com/aws/aws-sdk-go-v2 v1.51.4 h1:GlwLeoRkWwnPuTeQtDUeU4czLjZVcvqamX1bNWpMWgM=
+github.com/aws/aws-sdk-go-v2 v1.51.4/go.mod h1:2gmK0xucibOai5nN6h1dtS9iQdD+c2qRDehFyBzDab0=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2 h1:bv5wiQvwL27c/gdQIVi7XKQdX/Vc2XPJvlX468e9LAQ=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2/go.mod h1:asxTmNNc13MmnvjaIH2p66WFDnYNpYTgvIyvvVE28b4=
 github.com/aws/aws-sdk-go-v2/config v1.34.2 h1:1yEq/5Sxn8HRQVPgi6Vv/JrwCBnT7nzE0k+Khg7JlRw=
@@ -52,8 +52,8 @@ github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.4 h1:eo/bTlsfv0wiTbzv/rwOsdfp
 github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.4/go.mod h1:wNDxHK0RQ2FIs0hUz/DIJhMCb1KDpF1liHCyNRmH8Mo=
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.4 h1:3PWB4geCKH5je7t6eKMlgn9vf060TF1cXgwLOG0ZM38=
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.4/go.mod h1:vMXkj4VsxlRV9jLEYdL6CH01eBY25NgWTuPUCg8AISw=
-github.com/aws/smithy-go v1.33.0 h1:92u11Gd/NdJJXwCGXul0w0vdTGQoTcWzV1XtKWOZbCo=
-github.com/aws/smithy-go v1.33.0/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
+github.com/aws/smithy-go v1.33.1 h1:7t53nRpRjJkUFvniULucl3/lo8y4YzUtge8NNShFFy0=
+github.com/aws/smithy-go v1.33.1/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
 github.com/cenkalti/backoff/v4 v4.3.0 h1:MyRJ/UdXutAwSAT+s3wNd7MfTIcy71VQueUuFK343L8=
 github.com/cenkalti/backoff/v4 v4.3.0/go.mod h1:Y3VNntkOUPxTVeUxJ/G5vcM//AlwfmyYozVcomhLiZE=
 github.com/cenkalti/backoff/v7 v7.0.3 h1:oJlXCmDgfNcGYViwioz1cZ1kHebejP4OLfJ/gqMQVWA=
